@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 from Evaluation.patch import collect_patch
 
@@ -41,6 +41,7 @@ class CheckpointRecorder:
         provenance: Optional[dict] = None,
         provider: str = "",
         parent_checkpoint_id: str = "",
+        escalations: Optional[List[dict]] = None,
     ):
         self.store = store
         self.sandbox = sandbox
@@ -48,6 +49,9 @@ class CheckpointRecorder:
         self.agent_config = agent_config or {}
         self.provenance = provenance or {}
         self.provider = provider
+        #: Fixed for this recorder's lifetime: a handoff ends the loop, and the
+        #: next model gets a recorder of its own.
+        self.escalations = list(escalations or [])
         #: Set when resuming, so the recovered run's first checkpoint points back
         #: at the killed run's last one and the lineage survives the crash.
         self.last_checkpoint_id = parent_checkpoint_id
@@ -72,6 +76,7 @@ class CheckpointRecorder:
             error=snapshot.error,
             retries=snapshot.retries,
             interventions=snapshot.interventions,
+            escalations=self.escalations,
             patch_sha256=patch_sha,
             patch_meta=patch_meta,
             patch_error=patch_error,

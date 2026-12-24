@@ -8,6 +8,7 @@ works in, let alone its context.
 """
 from __future__ import annotations
 
+from Recovery.context import HARNESS_PREFIX
 from Tasks.schema import Task
 
 SYSTEM_PROMPT = """\
@@ -41,3 +42,20 @@ def build_system_prompt(task: Task, extra: str = "") -> str:
 
 def build_initial_messages(task: Task) -> list:
     return [{"role": "user", "content": task.description}]
+
+
+def build_handoff_messages(task: Task, summary: str) -> list:
+    """The opening message for a model taking over from a stuck one.
+
+    The task is word for word what the first model was given. The harness's note
+    sits in its own block, so it is visibly not part of the task.
+    """
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": task.description},
+                {"type": "text", "text": f"{HARNESS_PREFIX} {summary}"},
+            ],
+        }
+    ]

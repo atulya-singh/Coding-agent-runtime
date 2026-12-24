@@ -255,6 +255,8 @@ the message.
 ```
 Strategy A  retry                 timeouts, dropped connections, 429s
 Strategy B  retry with context    bad tool calls, loops, repeated failures
+Strategy C  rollback              the sandbox died mid-run
+Strategy D  escalate model        the agent is stuck and warnings did not help
 ```
 
 ### A: retrying what is worth retrying
@@ -353,6 +355,32 @@ going nowhere, not to override one that has arrived.
 still reach the model as ordinary tool results; the harness just never comments
 and never ends a run for looping. `python -m Recovery --config Agent/config.yaml`
 prints both policies and the exact call-by-call verdict the thresholds produce.
+
+### D: handing a stuck task to a stronger model
+
+When Strategy B ends a run as `agent_loop`, the next model up the ladder takes
+over. No other stop reason escalates: an API failure would follow the task to a
+different model on the same API.
+
+```
+python -m Agent <task_id> --model claude-haiku-4-5                  # can escalate
+python -m Agent <task_id> --model claude-haiku-4-5 --no-escalation  # the control arm
+```
+
+The ladder is `escalation.ladder` in `Agent/config.yaml`, weakest first. The
+default `model` is already at the top of it, so a run has to start lower to
+escalate. It also needs checkpoints: they are how the files get across.
+
+- **The stronger model gets the files and a short summary, not the
+  conversation.** The summary is built from the recorded tool calls, not by a
+  model, so it costs nothing and is the same every time.
+- **Limits cover the whole attempt.** Turns carry over and the new model gets the
+  budget that is left. If nothing is left, the run stays reported as stuck.
+- **Each model is priced at its own rates.** `escalations` on the run record has
+  one entry per handoff, with that model's tokens and cost; the run's totals
+  include them. If any model has no configured rates, the total is unknown.
+- **The handoff is a checkpoint.** A run killed after it resumes on the stronger
+  model, with the earlier spending still counted.
 
 ## Objective evaluation
 

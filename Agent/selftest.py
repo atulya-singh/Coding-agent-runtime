@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import tempfile
 from pathlib import Path
 from typing import List, Optional
 
@@ -26,8 +27,10 @@ from Evaluation.result import Outcome
 from Evaluation.selftest import Checks
 from Execution.tools.base import ToolResult
 from Recovery.context import ContextPolicy
+from Recovery.escalation import EscalationPolicy
 from Recovery.retry import RetryAttempt, RetryLog
 from State.checkpoint import Checkpoint
+from State.store import CheckpointStore
 from Tasks.harness import DEFAULT_REPO_CACHE, ensure_repo, file_at_commit
 from Tasks.loader import discover_task_dirs, load_task
 from Sandbox.secrets import SecretBroker
@@ -50,7 +53,13 @@ from .loop import (
 from .pricing import ModelPricing, cost_usd
 from .replay import SCRIPTED_USAGE as USAGE
 from .replay import ScriptedClient, finish_turn, replay_fix, text_turn, tool_turn
-from .run import RunConfig, TaskRun, run_task, run_task_with_rollback
+from .run import (
+    RunConfig,
+    TaskRun,
+    run_task,
+    run_task_with_escalation,
+    run_task_with_rollback,
+)
 from .tools import FINISH_TOOL_NAME, build_tool_specs
 
 DATASET_DIR = Path(__file__).parent.parent / "Tasks" / "dataset"
@@ -569,6 +578,283 @@ def check_rollback_handles_missing_agent(c: Checks) -> None:
     c.equal("only the first attempt is made", len(attempts.calls), 1)
 
 
+LADDER = ["weak", "middle", "strong"]
+
+
+def ladder_config(**overrides) -> AgentConfig:
+    """Three models whose rates differ by 10x, so tokens priced at the wrong
+    model's rates give a visibly wrong number."""
+    settings = {
+        "model": "weak",
+        "escalation": EscalationPolicy(ladder=list(LADDER)),
+        "pricing": {
+            "weak": ModelPricing(1.0, 1.0),
+            "middle": ModelPricing(10.0, 10.0),
+            "strong": ModelPricing(100.0, 100.0),
+        },
+    }
+    return AgentConfig(**{**settings, **overrides})
+
+
+def stuck_script() -> list:
+    """The same failing call until Strategy B stops the run: five turns."""
+    return [tool_turn("run_tests", {"command": "pytest -q"}, f"tu_{i}") for i in range(5)]
+
+
+class LoopRunTask:
+    """run_task without the container: the real AgentLoop and a real checkpoint
+    store. A fake store would let a handoff pass here that could never be read
+    back from disk."""
+
+    def __init__(self):
+        self.configs: List[AgentConfig] = []
+        self.clients: list = []
+        self.grading: List[bool] = []
+
+    def __call__(
+        self, task, task_dir, client=None, agent_config=None, repo=None,
+        config=None, store=None, resume_from=None,
+    ) -> TaskRun:
+        self.configs.append(agent_config)
+        self.clients.append(client)
+        self.grading.append(config.grade)
+
+        def save(snapshot: Snapshot) -> None:
+            if store is None:
+                return
+            store.save(
+                Checkpoint(
+                    task_id=task.task_id,
+                    step=snapshot.step,
+                    status=snapshot.status,
+                    model=snapshot.model,
+                    messages=snapshot.messages,
+                    tool_calls=snapshot.tool_calls,
+                    usage=snapshot.usage,
+                    cost_usd=snapshot.cost_usd,
+                    interventions=snapshot.interventions,
+                    escalations=resume_from.escalations if resume_from else [],
+                    patch_text="the files so far",
+                )
+            )
+
+        toolset = FakeToolset(
+            {"run_tests": ToolResult(tool="run_tests", success=False, error="1 failed")}
+        )
+        agent = AgentLoop(
+            task, toolset, client, agent_config, on_turn=save,
+            resume_from=resume_from.resume_state() if resume_from else None,
+        ).run()
+        return TaskRun(
+            task_id=task.task_id,
+            model=agent_config.model,
+            agent=agent,
+            resumed_from=resume_from.checkpoint_id if resume_from else "",
+            escalations=list(resume_from.escalations) if resume_from else [],
+        )
+
+
+def escalate(scripts: dict, config=None, resume_from=None, store=None, run_config=None):
+    """Run the escalation loop with one script per model."""
+    config = config or ladder_config()
+    store = store or CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-")))
+    runner = LoopRunTask()
+    run = run_task_with_escalation(
+        sample_task(),
+        Path("."),
+        client=ScriptedClient(scripts.get(config.model, []), config),
+        agent_config=config,
+        config=run_config,
+        store=store,
+        resume_from=resume_from,
+        run_fn=runner,
+        client_factory=lambda active: ScriptedClient(scripts[active.model], active),
+    )
+    return run, runner, store
+
+
+def check_escalation_hands_over(c: Checks) -> None:
+    """The core claim: a stuck model is replaced by the next one up, which gets
+    the files and a summary but not the conversation."""
+    config = ladder_config()
+    run, runner, store = escalate({"weak": stuck_script(), "middle": [finish_turn()]}, config)
+
+    c.equal("the stronger model finishes the task", run.agent.stop_reason, StopReason.FINISHED)
+    c.equal("models are tried in ladder order", [cfg.model for cfg in runner.configs], ["weak", "middle"])
+    c.equal("the run is attributed to the model that ended it", run.model, "middle")
+    c.equal("the caller's config is not changed", config.model, "weak")
+    c.check("the new model gets its own client", runner.clients[1].config.model == "middle")
+
+    seen = runner.clients[1].seen_messages[0]
+    text = " ".join(block["text"] for block in seen[0]["content"])
+    c.equal("it starts a new conversation", len(seen), 1)
+    c.check("which contains the task", sample_task().description in text)
+    c.check("and what the first model tried", "failing 5" in text and "1 failed" in text, text)
+
+    step = run.escalations[0]
+    c.equal(
+        "the handoff is on the record",
+        (len(run.escalations), step["from_model"], step["to_model"], step["reason"], step["at_turn"]),
+        (1, "weak", "middle", "agent_loop", 5),
+    )
+    c.equal("turns count across the whole attempt", run.agent.turns, 6)
+    c.equal("so does the tool history", len(run.agent.tool_calls), 5)
+    c.equal("the files carry over", store.latest(run.task_id).patch_text, "the files so far")
+
+
+def check_escalation_accounting(c: Checks) -> None:
+    """Five weak turns at 150 tokens and $1/Mtok, one middle turn at $10/Mtok."""
+    run, _, _ = escalate({"weak": stuck_script(), "middle": [finish_turn()]})
+    expected = (750 * 1.0 + 150 * 10.0) / 1_000_000
+
+    c.equal("tokens cover both models", total_tokens(run.usage), 900)
+    c.check(
+        "each model's tokens are priced at its own rates",
+        abs(run.cost_usd - expected) < 1e-12,
+        f"{run.cost_usd} != {expected}",
+    )
+    record = run.agent_record()
+    c.equal("the grade carries the total cost", record["cost_usd"], run.cost_usd)
+    c.equal("and the total tokens", record["total_tokens"], 900)
+    c.equal("and the handoff", record["escalations"], run.escalations)
+
+    config = ladder_config()
+    del config.pricing["weak"]
+    unpriced, _, _ = escalate({"weak": stuck_script(), "middle": [finish_turn()]}, config)
+    c.equal("one unpriced model makes the total unknown, not smaller", unpriced.cost_usd, None)
+
+
+def check_escalation_climbs_and_stops(c: Checks) -> None:
+    run, runner, _ = escalate({model: stuck_script() for model in LADDER})
+    c.equal("a run that stays stuck climbs the whole ladder", [cfg.model for cfg in runner.configs], LADDER)
+    c.equal("then is reported as stuck", run.agent.stop_reason, StopReason.AGENT_LOOP)
+    c.equal("with every handoff recorded", len(run.escalations), 2)
+    c.equal("and every token counted once", total_tokens(run.usage), 15 * 150)
+
+
+def check_escalation_not_triggered(c: Checks) -> None:
+    def models(config=None, script=None):
+        run, runner, _ = escalate(
+            {"weak": script or stuck_script(), "strong": stuck_script(), "elsewhere": stuck_script()},
+            config,
+        )
+        return run.agent.stop_reason, len(runner.configs)
+
+    stuck = (StopReason.AGENT_LOOP, 1)
+    off = ladder_config(escalation=EscalationPolicy(enabled=False, ladder=list(LADDER)))
+    c.equal("disabled: a stuck run stays stuck", models(off), stuck)
+    c.equal("already at the top: nowhere to go", models(ladder_config(model="strong")), stuck)
+    c.equal("a model not on the ladder never escalates", models(ladder_config(model="elsewhere")), stuck)
+    c.equal("no turns left: stays reported as stuck", models(ladder_config(max_turns=5)), stuck)
+    c.equal("no tokens left: stays reported as stuck", models(ladder_config(max_total_tokens=750)), stuck)
+    c.equal("no money left: stays reported as stuck", models(ladder_config(max_cost_usd=0.00075)), stuck)
+    c.equal(
+        "an API failure is not a reason to escalate",
+        models(script=[ModelError("503")]),
+        (StopReason.MODEL_ERROR, 1),
+    )
+
+    runner = LoopRunTask()
+    run = run_task_with_escalation(
+        sample_task(), Path("."), client=ScriptedClient(stuck_script(), ladder_config()), run_fn=runner
+    )
+    c.equal("no store: one attempt", (run.agent.stop_reason, len(runner.configs)), stuck)
+
+    task = sample_task()
+    for reason in StopReason:
+        if reason in (StopReason.AGENT_LOOP, StopReason.SANDBOX_GONE):
+            continue
+        attempts = ScriptedRunTask([TaskRun(task.task_id, agent=AgentRun(task.task_id, "weak", reason))])
+        run_task_with_escalation(
+            task, Path("."), agent_config=ladder_config(), store=FakeStore(), run_fn=attempts
+        )
+        c.equal(f"{reason.value} does not escalate", len(attempts.calls), 1)
+
+    uncaptured = FakeStore(Checkpoint(task_id=task.task_id, patch_error="the diff could not be taken"))
+    attempts = ScriptedRunTask(
+        [TaskRun(task.task_id, agent=AgentRun(task.task_id, "weak", StopReason.AGENT_LOOP))]
+    )
+    run_task_with_escalation(
+        task, Path("."), agent_config=ladder_config(), store=uncaptured, run_fn=attempts
+    )
+    c.equal("files that were never captured are not handed over", len(attempts.calls), 1)
+
+
+def check_escalation_budget(c: Checks) -> None:
+    """The limits bound the attempt, so a handoff must not refill them."""
+    config = ladder_config(max_total_tokens=1000, max_cost_usd=1.0)
+    _, runner, _ = escalate({"weak": stuck_script(), "middle": [finish_turn()]}, config)
+    c.equal("the stronger model gets the tokens that are left", runner.configs[1].max_total_tokens, 250)
+    c.check(
+        "and the money that is left",
+        abs(runner.configs[1].max_cost_usd - (1.0 - 0.00075)) < 1e-12,
+        str(runner.configs[1].max_cost_usd),
+    )
+
+    del config.pricing["strong"]
+    c.check(
+        "a cost budget needs rates for every model it could reach",
+        any("strong" in error for error in validate_config(config)),
+    )
+    config.escalation = EscalationPolicy(enabled=False, ladder=list(LADDER))
+    c.equal("unless escalation is off", validate_config(config), [])
+
+
+def check_escalation_survives_a_crash(c: Checks) -> None:
+    """Killed right after the handoff, before the stronger model's first turn."""
+
+    class Killed(Exception):
+        pass
+
+    store = CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-")))
+    config = ladder_config(max_total_tokens=1000)
+
+    def die(active):
+        raise Killed
+
+    try:
+        run_task_with_escalation(
+            sample_task(), Path("."), client=ScriptedClient(stuck_script(), config),
+            agent_config=config, store=store, run_fn=LoopRunTask(), client_factory=die,
+        )
+        c.check("the kill happened", False)
+    except Killed:
+        pass
+
+    saved = store.latest(sample_task().task_id)
+    c.equal("the handoff is already on disk", (saved.model, saved.status), ("middle", IN_PROGRESS))
+    c.equal("and can be resumed", saved.resumable, "")
+
+    run, runner, _ = escalate({"middle": [finish_turn()]}, config, resume_from=saved, store=store)
+    c.equal(
+        "it resumes on the stronger model, whatever the config names",
+        [cfg.model for cfg in runner.configs],
+        ["middle"],
+    )
+    c.equal("with the budget that was left", runner.configs[0].max_total_tokens, 250)
+    c.equal("and the first model's tokens still counted", total_tokens(run.usage), 900)
+
+
+def check_escalation_grades_once(c: Checks) -> None:
+    _, runner, _ = escalate(
+        {model: stuck_script() for model in LADDER}, run_config=RunConfig(grade=True)
+    )
+    c.equal("only the last possible model is graded inside its run", runner.grading, [False, False, True])
+
+
+def check_haiku_request(c: Checks) -> None:
+    """Haiku 4.5 answers a 400 to either field, and it starts the ladder."""
+    for model in ("claude-haiku-4-5", "claude-haiku-4-5-20251001"):
+        kwargs = ModelClient(AgentConfig(model=model), client=object()).request_kwargs([], [], "")
+        c.check(
+            f"{model} is not sent fields it rejects",
+            "thinking" not in kwargs and "output_config" not in kwargs,
+            str(kwargs),
+        )
+    kwargs = ModelClient(AgentConfig(model="claude-haiku-5-5"), client=object()).request_kwargs([], [], "")
+    c.check("a later Haiku still gets both", "thinking" in kwargs and "output_config" in kwargs)
+
+
 def check_stop_reason_attribution(c: Checks) -> None:
     """Principle 5 lives or dies on this split, so state it as a test."""
     agent = {reason for reason in StopReason if reason.is_agent_decision}
@@ -971,6 +1257,14 @@ def run_offline(c: Checks) -> None:
     check_rollback_ignores_other_stop_reasons(c)
     check_rollback_needs_no_store(c)
     check_rollback_handles_missing_agent(c)
+    check_escalation_hands_over(c)
+    check_escalation_accounting(c)
+    check_escalation_climbs_and_stops(c)
+    check_escalation_not_triggered(c)
+    check_escalation_budget(c)
+    check_escalation_survives_a_crash(c)
+    check_escalation_grades_once(c)
+    check_haiku_request(c)
     check_stop_reason_attribution(c)
     check_agent_record(c)
     check_run_infrastructure(c)
@@ -1038,6 +1332,50 @@ def run_end_to_end(c: Checks, task_ids, dataset_dir: Path, repo_cache: Path) -> 
         )
 
 
+def run_live_escalation(c: Checks, dataset_dir: Path, repo_cache: Path) -> None:
+    """The handoff across two real containers.
+
+    The weak agent writes a file and then gets stuck. The strong one replays the
+    known fix without touching that file, so finding it in the final diff proves
+    the weak agent's work crossed over.
+    """
+    task_dir = discover_task_dirs(dataset_dir)[0]
+    task = load_task(task_dir)
+    repo = ensure_repo(
+        task.repository, repo_cache, [task.commit, task.reference_commit], quiet=True
+    )
+    config = ladder_config(escalation=EscalationPolicy(ladder=["weak", "strong"]))
+    bad_edit = {"path": task.reference_paths[0], "old_string": "no such text", "new_string": "x"}
+    weak = [tool_turn("write_file", {"path": "NOTES.txt", "content": "from the weak agent\n"}, "tu_w")]
+    weak += [tool_turn("edit_file", bad_edit, f"tu_{i}") for i in range(8)]
+
+    run = run_task_with_escalation(
+        task,
+        task_dir,
+        client=ScriptedClient(weak, config),
+        agent_config=config,
+        repo=repo,
+        config=RunConfig(repo_cache=repo_cache, grade=True, quiet=True),
+        store=CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-"))),
+        client_factory=lambda active: ScriptedClient(replay_fix(task, repo), active),
+    )
+    if not c.check("both containers came up", not run.infrastructure_error, run.infrastructure_error):
+        return
+    c.equal(
+        "the stuck agent was replaced",
+        [(step["from_model"], step["to_model"]) for step in run.escalations],
+        [("weak", "strong")],
+    )
+    c.equal("the stronger one finished", run.agent.stop_reason, StopReason.FINISHED)
+    c.equal(
+        "the final diff holds both agents' work",
+        run.patch.files,
+        sorted(["NOTES.txt", *task.reference_paths]),
+    )
+    c.equal("it grades as solved", run.evaluation.outcome, Outcome.SOLVED)
+    c.equal("and the grade shows the handoff", len(run.evaluation.agent["escalations"]), 1)
+
+
 # ---- entry point -----------------------------------------------------------
 
 
@@ -1061,6 +1399,8 @@ def main(argv=None) -> int:
     if not args.offline:
         print("\n=== end-to-end: real container, scripted agent, graded patch")
         run_end_to_end(c, args.task_ids, Path(args.dataset), Path(args.repo_cache))
+        print("\n=== escalation: a stuck agent hands over across two real containers")
+        run_live_escalation(c, Path(args.dataset), Path(args.repo_cache))
 
     total = len(c.results)
     failed = len(c.failures)

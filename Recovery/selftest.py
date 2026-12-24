@@ -36,6 +36,12 @@ from .context import (
     validate_context_policy,
     validate_tool_call,
 )
+from .escalation import (
+    EscalationPolicy,
+    next_model,
+    summarize_attempt,
+    validate_escalation_policy,
+)
 from .failures import FailureType, classify, retry_after_seconds
 from .retry import (
     MAX_RETRY_AFTER,
@@ -777,6 +783,40 @@ def check_context_policy(c: Checks) -> None:
     )
 
 
+def check_escalation_policy(c: Checks) -> None:
+    print("\n--- strategy D: the ladder and the handoff summary")
+    ladder = ["a", "b", "c"]
+    c.equal("the next model is one step up", next_model(ladder, "a"), "b")
+    c.equal("the top has nowhere to go", next_model(ladder, "c"), None)
+    c.equal("an unknown model is not guessed at", next_model(ladder, "z"), None)
+
+    c.equal("the default policy is valid", validate_escalation_policy(EscalationPolicy()), [])
+    c.check("a repeated model is rejected", bool(validate_escalation_policy(EscalationPolicy(ladder=["a", "a"]))))
+    c.check("so is a ladder of one", bool(validate_escalation_policy(EscalationPolicy(ladder=["a"]))))
+    c.equal(
+        "unless escalation is off",
+        validate_escalation_policy(EscalationPolicy(enabled=False, ladder=["a"])),
+        [],
+    )
+    policy = EscalationPolicy(enabled=False, ladder=ladder)
+    c.equal("it roundtrips", EscalationPolicy.from_dict(policy.to_dict()), policy)
+
+    calls = [
+        {"tool": "edit_file", "arguments": {"path": "kept.py"}, "success": True},
+        {"tool": "edit_file", "arguments": {"path": "failed.py"}, "success": False, "error": "no match"},
+        {"tool": "write_file", "arguments": {"path": "refused.py"}, "success": False,
+         "error": "bad call", "dispatched": False},
+        {"tool": "run_tests", "arguments": {}, "success": False, "error": "E" * 5000},
+    ]
+    summary = summarize_attempt(calls, [{"reason": "repeated_call"}])
+    c.check("the summary names files that changed", "kept.py" in summary)
+    c.check("and not edits that never happened", "failed.py" not in summary and "refused.py" not in summary)
+    c.check("it says what the agent was warned about", "repeated_call" in summary)
+    c.check("one huge error does not take it over", len(summary) < 1000, str(len(summary)))
+    c.equal("the same run gives the same summary", summarize_attempt(calls, [{"reason": "repeated_call"}]), summary)
+    c.check("an attempt with no calls still has one", bool(summarize_attempt([], [])))
+
+
 def check_agent_config(c: Checks) -> None:
     print("\n--- the policy as agent configuration")
     from pathlib import Path
@@ -843,6 +883,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     check_tool_call_validation(c)
     check_loop_detection(c)
     check_context_policy(c)
+    check_escalation_policy(c)
     check_agent_config(c)
 
     failures = c.failures

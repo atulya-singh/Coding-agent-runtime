@@ -29,6 +29,10 @@ CONFIG_FILENAME = "agent_config.yaml"
 THINKING_MODES = ("adaptive", "off")
 #: output_config.effort. Unsupported on Haiku 4.5, which rejects the field.
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+#: Models that answer a 400 to both adaptive thinking and `effort`. The client
+#: leaves both fields out for these, so one config can drive a whole ladder.
+#: Prefixes, because a dated id (claude-haiku-4-5-20251001) is the same model.
+NO_ADAPTIVE_OR_EFFORT = ("claude-haiku-4-5",)
 
 
 @dataclass
@@ -72,8 +76,19 @@ class AgentConfig:
     # than a zero one.
     pricing: Dict[str, ModelPricing] = field(default_factory=dict)
 
+    @property
+    def takes_adaptive_and_effort(self) -> bool:
+        return not self.model.startswith(NO_ADAPTIVE_OR_EFFORT)
+
     def pricing_for_model(self) -> Optional[ModelPricing]:
         return self.pricing.get(self.model)
+
+    def models_above(self) -> List[str]:
+        """Every model this run could escalate to, weakest first."""
+        ladder = self.escalation.ladder
+        if not self.escalation.enabled or self.model not in ladder:
+            return []
+        return ladder[ladder.index(self.model) + 1 :]
 
     def to_dict(self) -> dict:
         return {
@@ -149,6 +164,15 @@ def validate_config(config: AgentConfig) -> List[str]:
                 f"max_cost_usd is set but no pricing is configured for model "
                 f"'{config.model}'; add it under `pricing` or unset the budget"
             )
+        else:
+            # Same problem one handoff later: the budget would stop being
+            # enforceable the moment an unpriced model took over.
+            unpriced = [m for m in config.models_above() if m not in config.pricing]
+            if unpriced:
+                errors.append(
+                    f"max_cost_usd is set but the escalation ladder can reach "
+                    f"{', '.join(unpriced)}, which has no pricing configured"
+                )
     if config.request_timeout <= 0:
         errors.append(f"request_timeout must be positive, got {config.request_timeout}")
     errors += [f"retry: {error}" for error in validate_policy(config.retry)]

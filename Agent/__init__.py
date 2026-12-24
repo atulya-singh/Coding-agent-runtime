@@ -12,7 +12,13 @@ from .loop import IN_PROGRESS, AgentLoop, AgentRun, Snapshot, StopReason
 from .pricing import ModelPricing, cost_usd
 from .prompts import build_initial_messages, build_system_prompt
 from .replay import ScriptedClient, replay_fix
-from .run import RunConfig, TaskRun, run_task
+from .run import (
+    RunConfig,
+    TaskRun,
+    run_task,
+    run_task_with_escalation,
+    run_task_with_rollback,
+)
 from .tools import FINISH_TOOL_NAME, FINISH_TOOL_SPEC, build_tool_specs
 
 __all__ = [
@@ -30,6 +36,8 @@ __all__ = [
     "ScriptedClient",
     "replay_fix",
     "run_task",
+    "run_task_with_rollback",
+    "run_task_with_escalation",
     "RunConfig",
     "TaskRun",
     "ModelClient",

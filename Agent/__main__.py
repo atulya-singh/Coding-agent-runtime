@@ -23,6 +23,7 @@ import argparse
 import json
 import logging
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import List, Optional
 
@@ -33,7 +34,8 @@ from Tasks.loader import discover_task_dirs, load_task
 from .client import API_KEY_NAME, ModelClient, ModelError
 from .config import AgentConfig, load_config, validate_config
 from .replay import ScriptedClient, replay_fix
-from .run import MAX_ROLLBACKS, RunConfig, TaskRun, run_task_with_rollback
+from .loop import total_tokens
+from .run import MAX_ROLLBACKS, RunConfig, TaskRun, run_task_with_escalation
 
 DATASET_DIR = Path(__file__).parent.parent / "Tasks" / "dataset"
 DEFAULT_CONFIG_PATH = Path(__file__).parent / "config.yaml"
@@ -48,6 +50,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", help="override the configured model")
     parser.add_argument("--max-turns", type=int, help="override the configured turn limit")
     parser.add_argument("--max-rollbacks", type=int, help="override the configured rollback limit")
+    parser.add_argument(
+        "--no-escalation",
+        action="store_true",
+        help="leave a stuck run stuck instead of handing it to a stronger model",
+    )
     parser.add_argument("--grade", action="store_true", help="grade each patch (a second container)")
     parser.add_argument("--dataset", default=str(DATASET_DIR))
     parser.add_argument("--repo-cache", default=str(DEFAULT_REPO_CACHE))
@@ -89,6 +96,10 @@ def _load_agent_config(args) -> AgentConfig:
         config.model = args.model
     if args.max_turns is not None:
         config.max_turns = args.max_turns
+    # Also off for the oracle: it is promised to spend nothing, and a handoff
+    # would build a real client.
+    if args.no_escalation or args.replay:
+        config.escalation = replace(config.escalation, enabled=False)
     return config
 
 
@@ -107,9 +118,14 @@ def _describe(run: TaskRun) -> str:
         + (f" -- {agent.error[:100]}" if agent.error else ""),
         f"  turns     {agent.turns}/{run.model}"
         f"  tools {len(agent.tool_calls)}"
-        f"  tokens {agent.total_tokens}"
-        f"  cost {_money(agent.cost_usd)}",
+        f"  tokens {total_tokens(run.usage)}"
+        f"  cost {_money(run.cost_usd)}",
     ]
+    for step in run.escalations:
+        lines.append(
+            f"  escalated {step['from_model']} -> {step['to_model']} at turn {step['at_turn']}"
+            f" ({step['reason']}), {_money(step['cost_usd'])} spent before it"
+        )
     if agent.summary:
         lines.append(f"  said      {agent.summary.strip()[:160]}")
     if agent.retries:
@@ -176,6 +192,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"budget {_money(agent_config.max_cost_usd) if agent_config.max_cost_usd else 'none'}  "
         f"checkpoints {args.state_root if store else 'off'}"
     )
+    # Said up front because it changes what a run can cost.
+    above = agent_config.models_above() if store else []
+    print(f"if stuck, escalates to {' -> '.join(above) if above else 'nothing'}")
     for task, _ in tasks:
         print(f"  would run {task.task_id} [{task.category.value}] in {task.resource_limit.to_sandbox_config().image}")
     if args.dry_run:
@@ -193,6 +212,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         client = ModelClient(agent_config)
         try:
             client.preflight()
+            # The rest of the ladder too: a bad id there would otherwise surface
+            # only once a run was already stuck and paid for.
+            for model in above:
+                ModelClient(replace(agent_config, model=model)).preflight()
         except ModelError as exc:
             print(f"\ncannot reach the model: {exc}", file=sys.stderr)
             print(
@@ -236,7 +259,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 continue
 
         print(f"\n=== {task.task_id}  [{task.category.value}]")
-        run = run_task_with_rollback(
+        run = run_task_with_escalation(
             task,
             task_dir,
             client=ScriptedClient(replay_fix(task, repo), agent_config) if args.replay else client,

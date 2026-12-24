@@ -144,9 +144,10 @@ class ModelClient:
         }
         # Adaptive is the only on-mode the current models accept; the older
         # fixed `budget_tokens` form is rejected by them.
-        if self.config.thinking == "adaptive":
+        tunable = self.config.takes_adaptive_and_effort
+        if tunable and self.config.thinking == "adaptive":
             kwargs["thinking"] = {"type": "adaptive"}
-        if self.config.effort:
+        if tunable and self.config.effort:
             kwargs["output_config"] = {"effort": self.config.effort}
         return kwargs
 

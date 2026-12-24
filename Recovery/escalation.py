@@ -155,6 +155,9 @@ class EscalationStep:
     #: What the weaker model's stretch cost on its own rates, so the record
     #: never prices one model's tokens at another's.
     cost_usd: Optional[float] = None
+    #: That stretch's tokens. The next model's count starts from zero, so
+    #: without this the record would lose them.
+    usage: dict = field(default_factory=dict)
     at: str = field(default_factory=utc_now)
 
     def to_dict(self) -> dict:
@@ -164,5 +167,6 @@ class EscalationStep:
             "reason": self.reason,
             "at_turn": self.at_turn,
             "cost_usd": self.cost_usd,
+            "usage": dict(self.usage),
             "at": self.at,
         }

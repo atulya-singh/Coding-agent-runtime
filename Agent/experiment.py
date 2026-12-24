@@ -132,6 +132,9 @@ def _spawn(task_id: str, state_root: Path, args) -> subprocess.Popen:
         "--dataset", args.dataset,
         "--repo-cache", args.repo_cache,
         "--quiet",
+        # This experiment varies the kill and nothing else; the resumed half runs
+        # on one model, so the killed half must too.
+        "--no-escalation",
     ]
     if args.replay:
         argv.append("--replay")

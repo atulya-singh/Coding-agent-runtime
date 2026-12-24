@@ -34,16 +34,17 @@ import logging
 import shutil
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional
 
 from Evaluation.evaluator import EvaluationConfig, Evaluator
 from Evaluation.patch import Patch, apply_patch, collect_patch
 from Evaluation.result import EvaluationResult
 from Execution.sandbox_tools import SandboxToolset
+from Recovery.escalation import EscalationStep, next_model, summarize_attempt
 from Sandbox import Sandbox
-from State.checkpoint import Checkpoint
+from State.checkpoint import IN_PROGRESS, Checkpoint, new_checkpoint_id, utc_now
 from State.recorder import CheckpointRecorder
 from State.store import CheckpointStore
 from Tasks.harness import DEFAULT_REPO_CACHE, ensure_repo, export_commit, tail
@@ -51,7 +52,8 @@ from Tasks.schema import Task
 
 from .client import ModelClient
 from .config import AgentConfig
-from .loop import AgentLoop, AgentRun, StopReason
+from .loop import AgentLoop, AgentRun, StopReason, add_usage, total_tokens, zero_usage
+from .prompts import build_handoff_messages
 
 logger = logging.getLogger("agent.run")
 
@@ -96,6 +98,29 @@ class TaskRun:
     #: they are on the record so that claim can be checked rather than trusted.
     checkpoint_id: str = ""
     resumed_from: str = ""
+    #: Handoffs to a stronger model (Recovery.EscalationStep dicts), oldest
+    #: first. `model` and `agent` describe the last model to work on the task;
+    #: the totals below cover every model that did.
+    escalations: List[dict] = field(default_factory=list)
+
+    @property
+    def usage(self) -> dict:
+        """Tokens across the whole attempt, not just the last model's stretch."""
+        usage = add_usage(zero_usage(), self.agent.usage if self.agent else {})
+        for step in self.escalations:
+            usage = add_usage(usage, step.get("usage") or {})
+        return usage
+
+    @property
+    def cost_usd(self) -> Optional[float]:
+        """Dollars across the whole attempt, each stretch at its own model's
+        rates. Unknown if any stretch is: a partial sum would read as a total."""
+        costs = [step.get("cost_usd") for step in self.escalations]
+        if self.agent is not None:
+            costs.append(self.agent.cost_usd)
+        if not costs or any(cost is None for cost in costs):
+            return None
+        return sum(costs)
 
     @property
     def ok(self) -> bool:
@@ -109,7 +134,13 @@ class TaskRun:
         since Phase 4, waiting for exactly this: who attempted the task, under
         what budget, and what it cost.
         """
-        lineage = {"checkpoint_id": self.checkpoint_id, "resumed_from": self.resumed_from}
+        lineage = {
+            "checkpoint_id": self.checkpoint_id,
+            "resumed_from": self.resumed_from,
+            # A task the first model solved and one it needed rescuing from are
+            # different results about that model.
+            "escalations": self.escalations,
+        }
         run = self.agent
         if run is None:
             return {"model": self.model, "provider": PROVIDER, **lineage}
@@ -120,9 +151,9 @@ class TaskRun:
             "agent_decided_to_stop": run.stop_reason.is_agent_decision,
             "turns": run.turns,
             "tool_calls": len(run.tool_calls),
-            "usage": run.usage,
-            "total_tokens": run.total_tokens,
-            "cost_usd": run.cost_usd,
+            "usage": self.usage,
+            "total_tokens": total_tokens(self.usage),
+            "cost_usd": self.cost_usd,
             "summary": run.summary,
             # How much the environment had to be worked around to produce this
             # grade. A solved task that needed four retries and one that needed
@@ -143,6 +174,10 @@ class TaskRun:
             "infrastructure_error": self.infrastructure_error,
             "checkpoint_id": self.checkpoint_id,
             "resumed_from": self.resumed_from,
+            "escalations": self.escalations,
+            "usage": self.usage,
+            "total_tokens": total_tokens(self.usage),
+            "cost_usd": self.cost_usd,
             "agent": self.agent.to_dict() if self.agent else None,
             "patch": self.patch.to_dict() if self.patch else None,
             "evaluation": self.evaluation.to_dict() if self.evaluation else None,
@@ -172,6 +207,7 @@ def run_task(
         task_id=task.task_id,
         model=agent_config.model,
         resumed_from=resume_from.checkpoint_id if resume_from else "",
+        escalations=list(resume_from.escalations) if resume_from else [],
     )
     started = time.monotonic()
 
@@ -253,6 +289,7 @@ def run_task(
     run.duration_ms = (time.monotonic() - started) * 1000
     return run
 
+
 def run_task_with_rollback(
     task: Task,
     task_dir: Path,
@@ -296,6 +333,151 @@ def run_task_with_rollback(
         resume_from = checkpoint
         rollbacks += 1
 
+
+def run_task_with_escalation(
+    task: Task,
+    task_dir: Path,
+    client: Any = None,
+    max_rollbacks: int = MAX_ROLLBACKS,
+    agent_config: Optional[AgentConfig] = None,
+    repo: Optional[Path] = None,
+    config: Optional[RunConfig] = None,
+    store: Optional[CheckpointStore] = None,
+    resume_from: Optional[Checkpoint] = None,
+    run_fn: Callable[..., TaskRun] = run_task,
+    client_factory: Callable[[AgentConfig], Any] = ModelClient,
+) -> TaskRun:
+    """Strategy D: attempt the task, and if the agent gets stuck
+    (StopReason.AGENT_LOOP), hand it to the next model up the ladder. Any other
+    stop reason is returned as-is, unjudged.
+
+    Strategy C runs inside this one, so every model on the ladder gets its own
+    rollback protection.
+
+    The limits in `agent_config` bound the attempt at the task, not each model:
+    turns carry over, and a stronger model gets whatever budget is left.
+
+    `run_fn` and `client_factory` exist so a test needs neither a container nor
+    an API key.
+    """
+    config = config or RunConfig()
+    agent_config = agent_config or getattr(client, "config", None) or AgentConfig()
+    started = time.monotonic()
+
+    while True:
+        active = _config_for_stretch(agent_config, resume_from)
+        # The caller's client is bound to the model it was built with. Also true
+        # on a resume: a run killed after a handoff continues on the model it had
+        # reached, not the one the command line names.
+        stretch_client = client if active.model == agent_config.model else client_factory(active)
+
+        # Not graded yet if this may turn out not to be the final stretch:
+        # grading is a second container, and the grade would be thrown away.
+        may_escalate = store is not None and bool(active.models_above())
+        stretch_config = replace(config, grade=False) if may_escalate else config
+
+        run = run_task_with_rollback(
+            task, task_dir, stretch_client, max_rollbacks, active, repo,
+            stretch_config, store, resume_from, run_fn,
+        )
+
+        handoff = _handoff(task, run, active, store) if may_escalate else None
+        if handoff is None:
+            if config.grade and not stretch_config.grade and run.patch is not None:
+                run.evaluation = _grade(task, task_dir, run, repo, config)
+            if may_escalate or run.escalations:
+                run.duration_ms = (time.monotonic() - started) * 1000
+            return run
+
+        # Saved before the new container is built, so a crash during setup
+        # resumes with the stronger model instead of the stuck one.
+        store.save(handoff)
+        logger.warning(
+            "%s: %s is stuck, handing over to %s", task.task_id, active.model, handoff.model
+        )
+        resume_from = handoff
+
+
+def _config_for_stretch(
+    agent_config: AgentConfig, resume_from: Optional[Checkpoint]
+) -> AgentConfig:
+    """The caller's config, moved to the model now working on the task and to
+    the budget the earlier ones left. The caller's own object is not touched:
+    the CLI reuses it for the next task."""
+    steps = resume_from.escalations if resume_from else []
+    if not steps:
+        return agent_config
+
+    max_tokens, max_cost = agent_config.max_total_tokens, agent_config.max_cost_usd
+    if max_tokens is not None:
+        max_tokens -= sum(total_tokens(step.get("usage") or {}) for step in steps)
+    if max_cost is not None:
+        max_cost -= sum(step.get("cost_usd") or 0.0 for step in steps)
+    return replace(
+        agent_config,
+        model=steps[-1]["to_model"],
+        max_total_tokens=max_tokens,
+        max_cost_usd=max_cost,
+    )
+
+
+def _handoff(
+    task: Task, run: TaskRun, active: AgentConfig, store: CheckpointStore
+) -> Optional[Checkpoint]:
+    """The checkpoint a stronger model should start from, or None if the run
+    should stand as it is."""
+    agent = run.agent
+    if agent is None or agent.stop_reason != StopReason.AGENT_LOOP:
+        return None
+    stronger = next_model(active.escalation.ladder, active.model)
+    if stronger is None:
+        return None
+
+    # With nothing left to spend, the new model would be stopped before its
+    # first call and "stuck" would be reported as "out of budget".
+    if agent.turns >= active.max_turns:
+        return None
+    if active.max_total_tokens is not None and agent.total_tokens >= active.max_total_tokens:
+        return None
+    if active.max_cost_usd is not None and (
+        agent.cost_usd is None or agent.cost_usd >= active.max_cost_usd
+    ):
+        return None
+
+    checkpoint = store.latest(task.task_id)
+    if checkpoint is None or checkpoint.resumable:
+        return None  # the files were not captured, so there is nothing to hand over
+
+    step = EscalationStep(
+        from_model=active.model,
+        to_model=stronger,
+        reason=agent.stop_reason.value,
+        at_turn=agent.turns,
+        cost_usd=agent.cost_usd,
+        usage=dict(agent.usage),
+    )
+    # The files, the turn count and the history carry over. The conversation
+    # does not, and neither does the usage: those tokens are now on the step,
+    # and left here they would be priced at the stronger model's rates.
+    return replace(
+        checkpoint,
+        checkpoint_id=new_checkpoint_id(),
+        parent_checkpoint_id=checkpoint.checkpoint_id,
+        created_at=utc_now(),
+        status=IN_PROGRESS,
+        model=stronger,
+        agent_config=replace(active, model=stronger).to_dict(),
+        messages=build_handoff_messages(
+            task, summarize_attempt(checkpoint.tool_calls, checkpoint.interventions)
+        ),
+        usage={},
+        cost_usd=None,
+        summary="",
+        error="",
+        escalations=[*checkpoint.escalations, step.to_dict()],
+    )
+
+
 def _recorder(
     store: CheckpointStore,
     sandbox: Sandbox,
@@ -316,6 +498,7 @@ def _recorder(
         },
         provider=PROVIDER,
         parent_checkpoint_id=resume_from.checkpoint_id if resume_from else "",
+        escalations=resume_from.escalations if resume_from else None,
     )
 
 

@@ -18,7 +18,8 @@ thinking: adaptive
 # How much reasoning the model spends per turn: low | medium | high | xhigh | max.
 # `high` is the API default. `xhigh` is the recommended setting for coding and
 # agentic work and is worth trying on the harder task categories; it costs more
-# tokens per turn. Haiku 4.5 rejects this field entirely.
+# tokens per turn. Haiku 4.5 rejects this field and adaptive thinking, so the
+# client leaves both out for that model.
 effort: high
 
 # Hard stop on loop iterations (one iteration = one round of tool calls). Also
@@ -87,6 +88,11 @@ context:
 # escalates: a stronger model can fix a capability problem, not an API outage.
 # The stronger model gets the files as they were left plus a short summary of
 # the failed attempt, not the full transcript.
+#
+# A run starts at `model` above and can only climb from there, so with the
+# default (the top of this ladder) nothing escalates; start lower to use it, e.g.
+# `--model claude-haiku-4-5`. max_turns and the budgets cover the whole attempt,
+# not each model.
 #
 # Weakest first. Every model here needs a `pricing` entry below, or a run that
 # escalates into it reports an unknown cost. enabled: false is the control arm:

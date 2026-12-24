@@ -1,20 +1,21 @@
-"""Phase 6: the recovery manager. Strategy A (retry) is what exists so far.
+"""Phase 6: the recovery manager. Strategies A to D exist so far.
 
 A leaf package on purpose. It imports nothing from Agent, Sandbox, Execution,
 Evaluation, State or Tasks, so every one of them can call into it without a
 cycle and without dragging the rest of the system into a unit test.
 
-plan.md Phase 6 lists six strategies; this package holds the first two, plus
-the failure taxonomy all six are written in:
+plan.md Phase 6 lists six strategies. This package holds the policy for each one
+built so far, plus the failure taxonomy all six are written in:
 
     A  retry                 retry.py    -- absorb what the agent could not have
                                             helped: timeouts, drops, rate limits
     B  retry with context    context.py  -- name what the agent did wrong and
                                             hand it back: bad calls, loops
-    C  rollback              \\
-    D  escalate model         |  not built; the taxonomy is already shaped
-    E  verifier-guided        |  to describe what they would act on
-    F  restart               /
+    C  rollback              Agent/run.py   -- rebuild from the last checkpoint
+    D  escalate model        escalation.py  -- hand a stuck task to a stronger
+                                            model (driven from Agent/run.py)
+    E  verifier-guided       \\  not built; the taxonomy is already shaped
+    F  restart               /  to describe what they would act on
 
 The split between A and B is the useful one. A is invisible to the agent by
 design -- a rate limit is not something it can act on, and telling it would only
@@ -34,6 +35,14 @@ from .context import (
     describe_parameters,
     validate_context_policy,
     validate_tool_call,
+)
+from .escalation import (
+    DEFAULT_LADDER,
+    EscalationPolicy,
+    EscalationStep,
+    next_model,
+    summarize_attempt,
+    validate_escalation_policy,
 )
 from .failures import Failure, FailureType, classify, retry_after_seconds
 from .retry import (
@@ -67,6 +76,12 @@ __all__ = [
     "DEFAULT_FAILURE_THRESHOLD",
     "DEFAULT_MAX_NUDGES",
     "DEFAULT_WINDOW",
+    "EscalationPolicy",
+    "EscalationStep",
+    "validate_escalation_policy",
+    "next_model",
+    "summarize_attempt",
+    "DEFAULT_LADDER",
     "RetryPolicy",
     "RetryAttempt",
     "RetryLog",
