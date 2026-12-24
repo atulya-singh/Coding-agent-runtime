@@ -20,21 +20,24 @@ import argparse
 import logging
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import List, Optional
 
 from Evaluation.patch import Patch, apply_patch
 from Evaluation.result import Outcome
-from Evaluation.selftest import Checks
+from Evaluation.selftest import PYTEST_FAILURES, Checks
 from Execution.tools.base import ToolResult
 from Recovery.context import ContextPolicy
 from Recovery.escalation import EscalationPolicy
+from Recovery.repair import RepairPolicy
 from Recovery.retry import RetryAttempt, RetryLog
 from State.checkpoint import Checkpoint
 from State.recorder import CheckpointRecorder
 from State.store import CheckpointStore
 from Tasks.harness import DEFAULT_REPO_CACHE, ensure_repo, file_at_commit
 from Tasks.loader import discover_task_dirs, load_task
+from Sandbox import SandboxResult
 from Sandbox.secrets import SecretBroker
 from Tasks.schema import Difficulty, Task, TaskCategory
 
@@ -59,10 +62,11 @@ from .run import (
     RunConfig,
     TaskRun,
     run_task,
-    run_task_with_escalation,
+    run_task_with_recovery,
     run_task_with_rollback,
 )
 from .tools import FINISH_TOOL_NAME, build_tool_specs
+from .verify import Verification, verify
 
 DATASET_DIR = Path(__file__).parent.parent / "Tasks" / "dataset"
 
@@ -761,10 +765,14 @@ class LoopRunTask:
     store. A fake store would let a handoff pass here that could never be read
     back from disk."""
 
-    def __init__(self):
+    def __init__(self, verdicts=()):
         self.configs: List[AgentConfig] = []
         self.clients: list = []
         self.grading: List[bool] = []
+        self.verifying: List[bool] = []
+        #: What the public tests say each time an agent finishes. Passing, once
+        #: these run out.
+        self.verdicts: List[Verification] = list(verdicts)
 
     def __call__(
         self, task, task_dir, client=None, agent_config=None, repo=None,
@@ -773,6 +781,7 @@ class LoopRunTask:
         self.configs.append(agent_config)
         self.clients.append(client)
         self.grading.append(config.grade)
+        self.verifying.append(config.verify)
 
         def save(snapshot: Snapshot) -> None:
             if store is None:
@@ -789,6 +798,7 @@ class LoopRunTask:
                     cost_usd=snapshot.cost_usd,
                     interventions=snapshot.interventions,
                     escalations=resume_from.escalations if resume_from else [],
+                    repairs=resume_from.repairs if resume_from else [],
                     patch_text="the files so far",
                 )
             )
@@ -800,21 +810,28 @@ class LoopRunTask:
             task, toolset, client, agent_config, on_turn=save,
             resume_from=resume_from.resume_state() if resume_from else None,
         ).run()
+        verification = None
+        if config.verify and agent.stop_reason.is_agent_decision:
+            verification = self.verdicts.pop(0) if self.verdicts else Verification(True)
         return TaskRun(
             task_id=task.task_id,
             model=agent_config.model,
             agent=agent,
+            repairs=list(resume_from.repairs) if resume_from else [],
+            verification=verification,
             resumed_from=resume_from.checkpoint_id if resume_from else "",
             escalations=list(resume_from.escalations) if resume_from else [],
         )
 
 
-def escalate(scripts: dict, config=None, resume_from=None, store=None, run_config=None):
-    """Run the escalation loop with one script per model."""
+def escalate(
+    scripts: dict, config=None, resume_from=None, store=None, run_config=None, verdicts=()
+):
+    """Run the recovery loop with one script per model."""
     config = config or ladder_config()
     store = store or CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-")))
-    runner = LoopRunTask()
-    run = run_task_with_escalation(
+    runner = LoopRunTask(verdicts)
+    run = run_task_with_recovery(
         sample_task(),
         Path("."),
         client=ScriptedClient(scripts.get(config.model, []), config),
@@ -910,7 +927,7 @@ def check_escalation_not_triggered(c: Checks) -> None:
     )
 
     runner = LoopRunTask()
-    run = run_task_with_escalation(
+    run = run_task_with_recovery(
         sample_task(), Path("."), client=ScriptedClient(stuck_script(), ladder_config()), run_fn=runner
     )
     c.equal("no store: one attempt", (run.agent.stop_reason, len(runner.configs)), stuck)
@@ -920,7 +937,7 @@ def check_escalation_not_triggered(c: Checks) -> None:
         if reason in (StopReason.AGENT_LOOP, StopReason.SANDBOX_GONE):
             continue
         attempts = ScriptedRunTask([TaskRun(task.task_id, agent=AgentRun(task.task_id, "weak", reason))])
-        run_task_with_escalation(
+        run_task_with_recovery(
             task, Path("."), agent_config=ladder_config(), store=FakeStore(), run_fn=attempts
         )
         c.equal(f"{reason.value} does not escalate", len(attempts.calls), 1)
@@ -929,7 +946,7 @@ def check_escalation_not_triggered(c: Checks) -> None:
     attempts = ScriptedRunTask(
         [TaskRun(task.task_id, agent=AgentRun(task.task_id, "weak", StopReason.AGENT_LOOP))]
     )
-    run_task_with_escalation(
+    run_task_with_recovery(
         task, Path("."), agent_config=ladder_config(), store=uncaptured, run_fn=attempts
     )
     c.equal("files that were never captured are not handed over", len(attempts.calls), 1)
@@ -968,7 +985,7 @@ def check_escalation_survives_a_crash(c: Checks) -> None:
         raise Killed
 
     try:
-        run_task_with_escalation(
+        run_task_with_recovery(
             sample_task(), Path("."), client=ScriptedClient(stuck_script(), config),
             agent_config=config, store=store, run_fn=LoopRunTask(), client_factory=die,
         )
@@ -994,7 +1011,159 @@ def check_escalation_grades_once(c: Checks) -> None:
     _, runner, _ = escalate(
         {model: stuck_script() for model in LADDER}, run_config=RunConfig(grade=True)
     )
-    c.equal("only the last possible model is graded inside its run", runner.grading, [False, False, True])
+    c.equal("no stretch is graded on its own", runner.grading, [False] * 3)
+
+
+def broken_tests() -> Verification:
+    return Verification(
+        False, "public_tests", "pytest -q", "1 failed",
+        [{"test": "tests/test_a.py::test_it", "message": "assert 1 == 2", "location": "tests/test_a.py:9"}],
+    )
+
+
+def check_repair_sends_the_agent_back(c: Checks) -> None:
+    """The agent says it is done, is shown what it broke, and fixes it."""
+    run, runner, store = escalate(
+        {"weak": [finish_turn("first"), write_turn("a.py", "fixed"), finish_turn("second")]},
+        verdicts=[broken_tests()],
+    )
+    c.equal("it finishes again", (run.agent.stop_reason, run.agent.summary), (StopReason.FINISHED, "second"))
+    c.check("and this time the check passes", run.verification.passed)
+    c.equal("on the same model", [cfg.model for cfg in runner.configs], ["weak", "weak"])
+
+    seen = runner.clients[0].seen_messages[1]
+    blocks = seen[-1]["content"]
+    c.equal("the conversation continues", [message["role"] for message in seen], ["user", "assistant", "user"])
+    c.equal("with its finish call answered first", blocks[0]["type"], "tool_result")
+    c.check(
+        "then the failing test and why it fails",
+        "tests/test_a.py::test_it" in blocks[-1]["text"] and "assert 1 == 2" in blocks[-1]["text"],
+        str(blocks),
+    )
+
+    step = run.repairs[0]
+    c.equal("the repair is on the record", (len(run.repairs), step["at_turn"], step["command"]), (1, 1, "pytest -q"))
+    c.equal("turns count across the whole attempt", run.agent.turns, 3)
+    c.equal("and so do tokens", total_tokens(run.usage), 450)
+    record = run.agent_record()
+    c.equal("the grade carries both", (record["repairs"], record["verification"]["passed"]), (run.repairs, True))
+    c.equal("and so does the checkpoint", store.latest(run.task_id).repairs, run.repairs)
+
+    spoke, runner, _ = escalate({"weak": [text_turn("all done"), finish_turn()]}, verdicts=[broken_tests()])
+    seen = runner.clients[0].seen_messages[1]
+    c.equal(
+        "an agent that just stopped talking is sent back too",
+        ([message["role"] for message in seen], spoke.agent.stop_reason),
+        (["user", "assistant", "user"], StopReason.FINISHED),
+    )
+
+
+def check_repair_limits(c: Checks) -> None:
+    def attempts(verdicts=None, script=None, **overrides):
+        run, runner, _ = escalate(
+            {"weak": script or [finish_turn()] * 9},
+            ladder_config(**overrides),
+            verdicts=verdicts or [broken_tests()] * 9,
+        )
+        return len(runner.configs), run
+
+    count, run = attempts()
+    c.equal("an agent that cannot fix it is sent back twice", (count, len(run.repairs)), (3, 2))
+    c.equal("then its answer stands", run.agent.stop_reason, StopReason.FINISHED)
+    c.check("with the failed check on the record", run.verification is not None and not run.verification.passed)
+
+    c.equal("max_repairs 0 only reports", attempts(repair=RepairPolicy(max_repairs=0))[0], 1)
+    c.equal("no turns left: not sent back", attempts(max_turns=1)[0], 1)
+    c.equal("no tokens left: not sent back", attempts(max_total_tokens=150)[0], 1)
+    c.equal("work that passes is not sent back", attempts([Verification(True)])[0], 1)
+    c.equal(
+        "nor is work whose setup broke: a new container could not be built",
+        attempts([Verification(False, "setup", "pip install -e .", "boom")])[0],
+        1,
+    )
+    c.equal("an agent that was stopped is never checked", attempts(script=[ModelError("503")])[1].verification, None)
+
+    _, runner, _ = escalate({"weak": [finish_turn()]}, ladder_config(repair=RepairPolicy(enabled=False)))
+    c.equal("disabled: nothing is even run", runner.verifying, [False])
+
+    runner = LoopRunTask([broken_tests()])
+    run_task_with_recovery(
+        sample_task(), Path("."), client=ScriptedClient([finish_turn()], ladder_config()), run_fn=runner
+    )
+    c.equal("no store: one attempt", (len(runner.configs), runner.verifying), (1, [False]))
+
+    c.check(
+        "a bad limit is a config error",
+        any("max_repairs" in error for error in validate_config(ladder_config(repair=RepairPolicy(max_repairs=-1)))),
+    )
+
+
+def check_repair_survives_a_crash(c: Checks) -> None:
+    """Killed after being sent back, before its next turn."""
+    store = CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-")))
+    runner = LoopRunTask([broken_tests()] * 9)
+
+    def die_on_the_second(*args, **kwargs):
+        if runner.configs:
+            raise KeyboardInterrupt
+        return runner(*args, **kwargs)
+
+    try:
+        run_task_with_recovery(
+            sample_task(), Path("."), client=ScriptedClient([finish_turn()], ladder_config()),
+            agent_config=ladder_config(), store=store, run_fn=die_on_the_second,
+        )
+        c.check("the kill happened", False)
+    except KeyboardInterrupt:
+        pass
+
+    saved = store.latest(sample_task().task_id)
+    c.equal("the repair is on disk and can be resumed", (len(saved.repairs), saved.resumable), (1, ""))
+    run, runner, _ = escalate(
+        {"weak": [finish_turn()] * 9}, resume_from=saved, store=store, verdicts=[broken_tests()] * 9
+    )
+    c.equal("the resumed run gets only the repairs that were left", (len(runner.configs), len(run.repairs)), (2, 2))
+
+
+class CommandSandbox:
+    """Answers run_command from a table; anything not in it succeeds."""
+
+    def __init__(self, results: dict):
+        self.results = results
+        self.commands: List[str] = []
+
+    def run_command(self, command, timeout=None) -> SandboxResult:
+        self.commands.append(command)
+        exit_code, output, timed_out = self.results.get(command, (0, "", False))
+        return SandboxResult(exit_code, output, "", exit_code == 0, 1.0, timed_out)
+
+
+def check_verification(c: Checks) -> None:
+    task = replace(
+        sample_task(), setup=["install"], build="build",
+        hidden_tests="SECRET hidden", regression_tests="SECRET regression",
+    )
+
+    def check(**results):
+        sandbox = CommandSandbox({{"tests": task.public_tests}.get(k, k): v for k, v in results.items()})
+        return verify(sandbox, task, 900.0), sandbox.commands
+
+    passed, commands = check()
+    c.check("a clean run passes", passed.passed)
+    c.equal("only checks the agent could run are used", commands, ["install", "build", task.public_tests])
+
+    failed, _ = check(tests=(1, PYTEST_FAILURES, False))
+    c.equal("failing tests are named", (failed.passed, len(failed.failures)), (False, 5))
+    c.check("and can be repaired", failed.repairable)
+
+    empty, _ = check(tests=(5, "no tests ran in 0.01s", False))
+    c.check("deleting the tests is not passing them", not empty.passed and "matched no tests" in empty.detail)
+    hung, _ = check(tests=(-1, "", True))
+    c.check("a hang is a failure, and says so", not hung.passed and "did not finish" in hung.detail)
+    built, commands = check(build=(1, "ImportError: no", False))
+    c.equal("a broken build stops there", (built.stage, commands), ("build", ["install", "build"]))
+    c.check("with its output", "ImportError: no" in built.detail)
+    c.check("a broken setup cannot be repaired", not check(install=(1, "", False))[0].repairable)
 
 
 def check_haiku_request(c: Checks) -> None:
@@ -1421,6 +1590,10 @@ def run_offline(c: Checks) -> None:
     check_escalation_budget(c)
     check_escalation_survives_a_crash(c)
     check_escalation_grades_once(c)
+    check_repair_sends_the_agent_back(c)
+    check_repair_limits(c)
+    check_repair_survives_a_crash(c)
+    check_verification(c)
     check_haiku_request(c)
     check_stop_reason_attribution(c)
     check_agent_record(c)
@@ -1506,7 +1679,7 @@ def run_live_escalation(c: Checks, dataset_dir: Path, repo_cache: Path) -> None:
     weak = [tool_turn("write_file", {"path": "NOTES.txt", "content": "from the weak agent\n"}, "tu_w")]
     weak += [tool_turn("edit_file", bad_edit, f"tu_{i}") for i in range(8)]
 
-    run = run_task_with_escalation(
+    run = run_task_with_recovery(
         task,
         task_dir,
         client=ScriptedClient(weak, config),
@@ -1567,6 +1740,46 @@ def run_live_rollback(c: Checks, dataset_dir: Path, repo_cache: Path) -> None:
     c.equal("it grades as solved", run.evaluation.outcome, Outcome.SOLVED)
 
 
+def run_live_repair(c: Checks, dataset_dir: Path, repo_cache: Path) -> None:
+    """An agent that breaks a public test, says it is done, and is sent back."""
+    task_dir = discover_task_dirs(dataset_dir)[3]
+    task = load_task(task_dir)
+    repo = ensure_repo(
+        task.repository, repo_cache, [task.commit, task.reference_commit], quiet=True
+    )
+    # A file the known fix also rewrites, so replaying the fix is the repair.
+    path, signature = "requests/utils.py", "def parse_dict_header(value):\n"
+    original = file_at_commit(repo, task.commit, path).decode("utf-8")
+    broken = original.replace(signature, signature + "    return {}\n\n")
+    c.check("the planted break is really there", broken != original and path in task.reference_paths)
+    script = [
+        tool_turn("write_file", {"path": path, "content": broken}, "tu_break"),
+        finish_turn("done"),
+    ]
+    client = ScriptedClient(script + replay_fix(task, repo))
+    run = run_task_with_recovery(
+        task,
+        task_dir,
+        client=client,
+        repo=repo,
+        config=RunConfig(repo_cache=repo_cache, grade=True, quiet=True),
+        store=CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-"))),
+    )
+    if not c.check("both containers came up", not run.infrastructure_error, run.infrastructure_error):
+        return
+    if not c.equal("the agent was sent back once", len(run.repairs), 1):
+        return
+    failures = run.repairs[0]["failures"]
+    c.check(
+        "with the real failures from real pytest",
+        bool(failures) and all("test_parse_dict_header" in f["test"] and f["message"] for f in failures),
+        str(failures[:2]),
+    )
+    c.check("its second answer passes the check", run.verification is not None and run.verification.passed)
+    c.equal("the final diff is only the real fix", run.patch.files, sorted(task.reference_paths))
+    c.equal("it grades as solved", run.evaluation.outcome, Outcome.SOLVED)
+
+
 # ---- entry point -----------------------------------------------------------
 
 
@@ -1594,6 +1807,8 @@ def main(argv=None) -> int:
         run_live_escalation(c, Path(args.dataset), Path(args.repo_cache))
         print("\n=== rollback: a timeout kills a real container mid-run")
         run_live_rollback(c, Path(args.dataset), Path(args.repo_cache))
+        print("\n=== repair: a finished agent is sent back with the test it broke")
+        run_live_repair(c, Path(args.dataset), Path(args.repo_cache))
 
     total = len(c.results)
     failed = len(c.failures)

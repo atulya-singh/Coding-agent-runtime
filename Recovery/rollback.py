@@ -79,9 +79,12 @@ def with_note(messages: List[dict], note: str) -> List[dict]:
     """`messages` with the note added to the final user message.
 
     Added to it rather than sent after it: that message holds the tool results
-    the API requires straight after the calls they answer. The original list is
-    not modified.
+    the API requires straight after the calls they answer. An agent that stopped
+    without calling a tool left no such message, so the note becomes one. The
+    original list is not modified.
     """
+    if messages[-1]["role"] != "user":
+        return [*messages, {"role": "user", "content": [{"type": "text", "text": note}]}]
     last = dict(messages[-1])
     content = last["content"]
     blocks = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)

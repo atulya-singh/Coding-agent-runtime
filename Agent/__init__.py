@@ -16,10 +16,11 @@ from .run import (
     RunConfig,
     TaskRun,
     run_task,
-    run_task_with_escalation,
+    run_task_with_recovery,
     run_task_with_rollback,
 )
 from .tools import FINISH_TOOL_NAME, FINISH_TOOL_SPEC, build_tool_specs
+from .verify import Verification, verify
 
 __all__ = [
     "AgentConfig",
@@ -37,7 +38,9 @@ __all__ = [
     "replay_fix",
     "run_task",
     "run_task_with_rollback",
-    "run_task_with_escalation",
+    "run_task_with_recovery",
+    "Verification",
+    "verify",
     "RunConfig",
     "TaskRun",
     "ModelClient",

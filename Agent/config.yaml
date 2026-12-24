@@ -104,6 +104,16 @@ escalation:
     - claude-sonnet-5
     - claude-opus-5
 
+# What happens when the agent says it is done (Recovery Strategy E). The harness
+# runs the task's setup, build and public tests; if one fails, the agent is shown
+# the failures and sent back to fix them, at most max_repairs times per task.
+# Hidden and regression tests are never used here: those are the grade.
+#
+# enabled: false is the control arm: the agent decides when it is finished.
+repair:
+  enabled: true
+  max_repairs: 2
+
 # Token rates in dollars per million tokens. Rates are configuration, not code:
 # a stale number here would silently corrupt every cost figure the project
 # reports, and a model with no entry reports an unknown cost rather than a free

@@ -16,6 +16,7 @@ import yaml
 
 from Recovery.context import ContextPolicy, validate_context_policy
 from Recovery.escalation import EscalationPolicy, validate_escalation_policy
+from Recovery.repair import RepairPolicy, validate_repair_policy
 from Recovery.retry import RetryPolicy, validate_policy
 
 from .pricing import ModelPricing
@@ -71,6 +72,10 @@ class AgentConfig:
     # Strategy D). An experimental variable like the two above: a success rate
     # with escalation on is a claim about the ladder, not about `model` alone.
     escalation: EscalationPolicy = field(default_factory=EscalationPolicy)
+    # Whether an agent that says it is done has that checked, and how often it
+    # is sent back (Recovery Strategy E). plan.md's Experiment 2 compares the
+    # two, and `enabled: false` is the agent-decides arm.
+    repair: RepairPolicy = field(default_factory=RepairPolicy)
     # Token rates per model, keyed by model id. Not hardcoded in pricing.py: see
     # that module for why. A model missing here reports an unknown cost rather
     # than a zero one.
@@ -103,6 +108,7 @@ class AgentConfig:
             "retry": self.retry.to_dict(),
             "context": self.context.to_dict(),
             "escalation": self.escalation.to_dict(),
+            "repair": self.repair.to_dict(),
             "pricing": {name: rates.to_dict() for name, rates in self.pricing.items()},
         }
 
@@ -127,6 +133,7 @@ class AgentConfig:
             retry=RetryPolicy.from_dict(data.get("retry")),
             context=ContextPolicy.from_dict(data.get("context")),
             escalation=EscalationPolicy.from_dict(data.get("escalation")),
+            repair=RepairPolicy.from_dict(data.get("repair")),
             pricing={
                 name: ModelPricing.from_dict(rates)
                 for name, rates in (data.get("pricing") or {}).items()
@@ -178,6 +185,7 @@ def validate_config(config: AgentConfig) -> List[str]:
     errors += [f"retry: {error}" for error in validate_policy(config.retry)]
     errors += [f"context: {error}" for error in validate_context_policy(config.context)]
     errors += [f"escalation: {error}" for error in validate_escalation_policy(config.escalation)]
+    errors += [f"repair: {error}" for error in validate_repair_policy(config.repair)]
     return errors
 
 

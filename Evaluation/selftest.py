@@ -38,7 +38,7 @@ from . import static_checks as checks
 from .evaluator import EvaluationConfig, Evaluator
 from .metrics import aggregate, format_report
 from .patch import Patch, PatchError, apply_patch, collect_patch, diff_trees
-from .pytest_report import parse
+from .pytest_report import parse, parse_failures
 from .reference import reference_patch
 from .result import Outcome, Stage, StageResult, StageStatus, credit_for, decide_outcome
 from .result import EvaluationResult
@@ -80,6 +80,74 @@ class Checks:
 # ---- offline: the parts that must be right before any container runs -------
 
 
+#: Real pytest 8.3.3 output, shortened. The awkward parts are deliberate: a
+#: parameter holding both separators, a failure line printed by a test, two
+#: tests with one name, and a file that never imported.
+PYTEST_FAILURES = """\
+=================================== FAILURES ===================================
+__________________________ TestB.test_c[a::b - c] ___________________________
+    def test_c(self, x):
+>       f()
+
+test_a.py:6:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+>       def f(): assert x == "long"
+E       AssertionError: why - because
+E       assert 'a::b - c' == 'long'
+
+test_a.py:5: AssertionError
+___________________________________ test_it ____________________________________
+E   ValueError: first
+
+test_a.py:7: ValueError
+___________________________________ test_it ____________________________________
+E       assert 1 == 2
+
+test_b.py:3: AssertionError
+----------------------------- Captured stdout call -----------------------------
+FAILED fake::x - no
+____________________________ ERROR collecting test_c.py ____________________________
+test_c.py:1: in <module>
+    import nope
+E   ModuleNotFoundError: No module named 'nope'
+=========================== short test summary info ============================
+FAILED test_a.py::TestB::test_c[a::b - c] - AssertionError: why - bec...
+FAILED test_a.py::test_it - ValueError: first
+FAILED test_b.py::test_it - assert 1 == 2
+FAILED test_b.py::test_quiet - it only has a summary line
+ERROR test_c.py
+4 failed, 1 passed, 1 error in 0.01s
+"""
+
+
+def check_failure_parsing(c: "Checks") -> None:
+    failures = parse_failures(PYTEST_FAILURES)
+    c.equal(
+        "every failure pytest listed is named, and nothing a test printed",
+        [failure.test for failure in failures],
+        [
+            "test_a.py::TestB::test_c[a::b - c]", "test_a.py::test_it", "test_b.py::test_it",
+            "test_b.py::test_quiet", "test_c.py",
+        ],
+    )
+    if len(failures) != 5:
+        return
+    c.equal(
+        "the message is the full one, not the summary's cut-off version",
+        failures[0].message,
+        "AssertionError: why - because\nassert 'a::b - c' == 'long'",
+    )
+    c.equal("the location is the deepest frame", failures[0].location, "test_a.py:5")
+    c.equal(
+        "two tests with one name keep their own messages",
+        (failures[1].message, failures[2].message),
+        ("ValueError: first", "assert 1 == 2"),
+    )
+    c.equal("a failure with no section keeps its summary", failures[3].message, "it only has a summary line")
+    c.check("a file that did not import says why", "No module named 'nope'" in failures[4].message)
+    c.equal("output that is not pytest's names nothing", parse_failures("make: *** [test] Error 1"), [])
+
+
 def check_pytest_parsing(c: Checks) -> None:
     print("\n--- pytest output parsing")
 
@@ -112,6 +180,7 @@ def check_pytest_parsing(c: Checks) -> None:
     errored = parse("!!!! Interrupted: 1 error during collection !!!!\n1 error in 0.05s")
     c.check("counts collection errors", errored is not None and errored.errors == 1)
 
+    check_failure_parsing(c)
     c.check("returns None when there is no summary", parse("Traceback ...") is None)
     c.check(
         "ignores a traceback line that merely says 'passed'",

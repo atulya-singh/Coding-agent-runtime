@@ -43,6 +43,7 @@ from .escalation import (
     validate_escalation_policy,
 )
 from .failures import FailureType, classify, retry_after_seconds
+from .repair import RepairPolicy, RepairStep, repair_note, validate_repair_policy
 from .retry import (
     MAX_RETRY_AFTER,
     MIN_JITTER,
@@ -52,6 +53,7 @@ from .retry import (
     retry_call,
     validate_policy,
 )
+from .rollback import with_note
 
 #: Exception names the table claims come from the anthropic SDK. Checked against
 #: the installed SDK below, because a renamed exception class would silently
@@ -859,6 +861,35 @@ def check_agent_config(c: Checks) -> None:
         c.equal("  ...with no complaints either", validate_context_policy(loaded.context), [])
 
 
+def check_repair_policy(c: Checks) -> None:
+    c.equal("the default repair policy is valid", validate_repair_policy(RepairPolicy()), [])
+    c.check("a negative limit is not", bool(validate_repair_policy(RepairPolicy(max_repairs=-1))))
+    policy = RepairPolicy(enabled=False, max_repairs=7)
+    c.equal("the policy survives a round trip", RepairPolicy.from_dict(policy.to_dict()), policy)
+
+    failures = [
+        {"test": f"t.py::test_{i}", "message": f"assert {i} == 0", "location": f"t.py:{i}"}
+        for i in range(12)
+    ]
+    note = repair_note(RepairStep(at_turn=3, command="pytest -q", failures=failures))
+    c.check("the note is marked as the harness speaking", note.startswith(HARNESS_PREFIX))
+    c.check(
+        "it gives the command, the test, the place and the reason",
+        all(part in note for part in ("pytest -q", "t.py::test_1", "t.py:1", "assert 1 == 0")),
+        note,
+    )
+    c.check("a long list is cut", "t.py::test_10" not in note and "and 2 more" in note, note)
+    c.check("but counted in full", "Failing: 12" in note)
+
+    raw = repair_note(RepairStep(at_turn=3, command="make", detail="undefined symbol"))
+    c.check("with no named tests it falls back to the output", "undefined symbol" in raw)
+
+    spoke = [{"role": "user", "content": "task"}, {"role": "assistant", "content": []}]
+    noted = with_note(spoke, "hello")
+    c.equal("a note after the agent's own last word is a new user message", len(noted), 3)
+    c.equal("and leaves the original alone", (noted[-1]["role"], len(spoke)), ("user", 2))
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m Recovery.selftest")
     parser.add_argument(
@@ -884,6 +915,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     check_loop_detection(c)
     check_context_policy(c)
     check_escalation_policy(c)
+    check_repair_policy(c)
     check_agent_config(c)
 
     failures = c.failures

@@ -257,6 +257,7 @@ Strategy A  retry                 timeouts, dropped connections, 429s
 Strategy B  retry with context    bad tool calls, loops, repeated failures
 Strategy C  rollback              the sandbox died mid-run
 Strategy D  escalate model        the agent is stuck and warnings did not help
+Strategy E  verifier-guided       the agent says it is done and the tests disagree
 ```
 
 ### A: retrying what is worth retrying
@@ -393,6 +394,25 @@ escalate. It also needs checkpoints: they are how the files get across.
   include them. If any model has no configured rates, the total is unknown.
 - **The handoff is a checkpoint.** A run killed after it resumes on the stronger
   model, with the earlier spending still counted.
+
+### E: checking the work before accepting it
+
+When the agent says it is done, the harness runs the task's setup, build and
+public tests. If one fails, the agent gets a list of the failing tests, each with
+its error and location, and carries on in the same conversation. It is sent back
+at most twice per task (`repair.max_repairs`); after that its answer stands.
+
+- **It never sees the grade.** Hidden and regression tests are not run here, and
+  the agent could have run every check that is.
+- **The diff is collected first.** A test that hangs destroys the container, and
+  by then the work is already out of it.
+- **Setup is run again before the tests**, so a change to the dependencies is
+  tested with the new ones. If setup itself fails the agent is not sent back,
+  because the container for the repair could not be built either.
+- **It is on the record.** `repairs` has one entry per time it was sent back, and
+  `verification` is the last check's result.
+
+`--no-repair` is the control arm: the agent decides when it is finished.
 
 ## Objective evaluation
 

@@ -43,6 +43,7 @@ from Evaluation.patch import Patch, apply_patch, collect_patch
 from Evaluation.result import EvaluationResult
 from Execution.sandbox_tools import SandboxToolset
 from Recovery.escalation import EscalationStep, next_model, summarize_attempt
+from Recovery.repair import RepairStep, repair_note
 from Recovery.rollback import RollbackStep, fatal_call, rollback_note, with_note
 from Sandbox import Sandbox
 from State.checkpoint import IN_PROGRESS, Checkpoint, new_checkpoint_id, utc_now
@@ -55,6 +56,7 @@ from .client import ModelClient
 from .config import AgentConfig
 from .loop import AgentLoop, AgentRun, StopReason, add_usage, total_tokens, zero_usage
 from .prompts import build_handoff_messages
+from .verify import Verification, verify
 
 logger = logging.getLogger("agent.run")
 
@@ -75,6 +77,9 @@ class RunConfig:
     artifacts_dir: Optional[Path] = None
     #: Grade the resulting patch through the Phase 4 pipeline (a second container).
     grade: bool = False
+    #: Check the work when the agent says it is done (Recovery Strategy E).
+    #: Set by run_task_with_recovery, which is what acts on the answer.
+    verify: bool = False
     quiet: bool = False
     #: Distinguishes this attempt's container from another at the same task --
     #: a resumed run must not collide with the orphan the killed one left behind.
@@ -105,6 +110,10 @@ class TaskRun:
     escalations: List[dict] = field(default_factory=list)
     #: Times the container was lost and rebuilt (Recovery.RollbackStep dicts).
     rollbacks: List[dict] = field(default_factory=list)
+    #: Times the agent was sent back to fix a failed check (Recovery.RepairStep
+    #: dicts), and the check after its last finish. None if nothing was checked.
+    repairs: List[dict] = field(default_factory=list)
+    verification: Optional[Verification] = None
 
     @property
     def usage(self) -> dict:
@@ -145,6 +154,9 @@ class TaskRun:
             # A task the first model solved and one it needed rescuing from are
             # different results about that model.
             "escalations": self.escalations,
+            # And one that was right first time from one that had to be told.
+            "repairs": self.repairs,
+            "verification": self.verification.to_dict() if self.verification else None,
         }
         run = self.agent
         if run is None:
@@ -181,6 +193,8 @@ class TaskRun:
             "resumed_from": self.resumed_from,
             "escalations": self.escalations,
             "rollbacks": self.rollbacks,
+            "repairs": self.repairs,
+            "verification": self.verification.to_dict() if self.verification else None,
             "usage": self.usage,
             "total_tokens": total_tokens(self.usage),
             "cost_usd": self.cost_usd,
@@ -215,6 +229,7 @@ def run_task(
         resumed_from=resume_from.checkpoint_id if resume_from else "",
         escalations=list(resume_from.escalations) if resume_from else [],
         rollbacks=list(resume_from.rollbacks) if resume_from else [],
+        repairs=list(resume_from.repairs) if resume_from else [],
     )
     started = time.monotonic()
 
@@ -284,6 +299,9 @@ def run_task(
                         "the container was torn down before the diff could be collected "
                         "(a command timed out); the agent's work is not recoverable"
                     )
+                elif config.verify and run.agent.stop_reason.is_agent_decision:
+                    # After the diff is safely out, never before: see verify.py.
+                    run.verification = _verify(sandbox, task, config)
     except Exception as exc:  # noqa: BLE001 -- anything escaping here is ours
         run.infrastructure_error = f"{type(exc).__name__}: {exc}"
         logger.exception("running %s failed before the agent could be graded", task.task_id)
@@ -385,7 +403,7 @@ def _rolled_back(checkpoint: Checkpoint, dead: AgentRun) -> Checkpoint:
     )
 
 
-def run_task_with_escalation(
+def run_task_with_recovery(
     task: Task,
     task_dir: Path,
     client: Any = None,
@@ -398,22 +416,32 @@ def run_task_with_escalation(
     run_fn: Callable[..., TaskRun] = run_task,
     client_factory: Callable[[AgentConfig], Any] = ModelClient,
 ) -> TaskRun:
-    """Strategy D: attempt the task, and if the agent gets stuck
-    (StopReason.AGENT_LOOP), hand it to the next model up the ladder. Any other
-    stop reason is returned as-is, unjudged.
+    """Attempt the task with every run-level recovery strategy in play.
 
-    Strategy C runs inside this one, so every model on the ladder gets its own
-    rollback protection.
+    Each pass runs one stretch, with Strategy C inside it. How the stretch ended
+    decides what happens next, and at most one of these applies:
 
-    The limits in `agent_config` bound the attempt at the task, not each model:
-    turns carry over, and a stronger model gets whatever budget is left.
+        E  the agent finished but its work fails a check  -> show it the failures
+        D  the agent got stuck                            -> a stronger model
 
-    `run_fn` and `client_factory` exist so a test needs neither a container nor
-    an API key.
+    Either one produces a checkpoint, which the next stretch starts from. If
+    neither applies, the run stands as it is.
+
+    The limits in `agent_config` bound the attempt at the task, not each
+    stretch: turns carry over, and a stronger model gets the budget that is left.
+
+    Without a store there are no checkpoints to continue from, so this is one
+    attempt. `run_fn` and `client_factory` exist so a test needs neither a
+    container nor an API key.
     """
     config = config or RunConfig()
     agent_config = agent_config or getattr(client, "config", None) or AgentConfig()
     started = time.monotonic()
+    # Graded once, at the end: grading is a second container, and the grade of a
+    # stretch that turns out not to be the last would be thrown away.
+    stretch_config = replace(
+        config, grade=False, verify=store is not None and agent_config.repair.enabled
+    )
 
     while True:
         active = _config_for_stretch(agent_config, resume_from)
@@ -422,31 +450,83 @@ def run_task_with_escalation(
         # reached, not the one the command line names.
         stretch_client = client if active.model == agent_config.model else client_factory(active)
 
-        # Not graded yet if this may turn out not to be the final stretch:
-        # grading is a second container, and the grade would be thrown away.
-        may_escalate = store is not None and bool(active.models_above())
-        stretch_config = replace(config, grade=False) if may_escalate else config
-
         run = run_task_with_rollback(
             task, task_dir, stretch_client, max_rollbacks, active, repo,
             stretch_config, store, resume_from, run_fn,
         )
 
-        handoff = _handoff(task, run, active, store) if may_escalate else None
-        if handoff is None:
-            if config.grade and not stretch_config.grade and run.patch is not None:
-                run.evaluation = _grade(task, task_dir, run, repo, config)
-            if may_escalate or run.escalations:
-                run.duration_ms = (time.monotonic() - started) * 1000
-            return run
-
+        resume_from = _next_stretch(task, run, active, store)
+        if resume_from is None:
+            break
         # Saved before the new container is built, so a crash during setup
-        # resumes with the stronger model instead of the stuck one.
-        store.save(handoff)
-        logger.warning(
-            "%s: %s is stuck, handing over to %s", task.task_id, active.model, handoff.model
-        )
-        resume_from = handoff
+        # resumes from here and not from before the decision.
+        store.save(resume_from)
+
+    if config.grade and run.patch is not None:
+        run.evaluation = _grade(task, task_dir, run, repo, config)
+    run.duration_ms = (time.monotonic() - started) * 1000
+    return run
+
+
+def _next_stretch(
+    task: Task, run: TaskRun, active: AgentConfig, store: Optional[CheckpointStore]
+) -> Optional[Checkpoint]:
+    """The checkpoint the attempt should continue from, or None if it is over."""
+    if store is None or run.agent is None or not _has_budget_left(run.agent, active):
+        return None
+    checkpoint = store.latest(task.task_id)
+    if checkpoint is None or checkpoint.patch_error:
+        return None  # the files were not captured, so there is nothing to continue
+    return _repair(run, active, checkpoint) or _handoff(task, run.agent, active, checkpoint)
+
+
+def _has_budget_left(agent: AgentRun, active: AgentConfig) -> bool:
+    """With nothing left to spend, the next stretch would be stopped before its
+    first call and the real ending would be reported as "out of budget"."""
+    if agent.turns >= active.max_turns:
+        return False
+    if active.max_total_tokens is not None and agent.total_tokens >= active.max_total_tokens:
+        return False
+    if active.max_cost_usd is not None:
+        return agent.cost_usd is not None and agent.cost_usd < active.max_cost_usd
+    return True
+
+
+def _continue_from(checkpoint: Checkpoint, **changes) -> Checkpoint:
+    """A new in-progress checkpoint with the same files, turns and history."""
+    return replace(
+        checkpoint,
+        checkpoint_id=new_checkpoint_id(),
+        parent_checkpoint_id=checkpoint.checkpoint_id,
+        created_at=utc_now(),
+        status=IN_PROGRESS,
+        **{"summary": "", "error": "", **changes},
+    )
+
+
+def _repair(run: TaskRun, active: AgentConfig, checkpoint: Checkpoint) -> Optional[Checkpoint]:
+    """Strategy E: the same agent and the same conversation, plus what it broke."""
+    verification = run.verification
+    if verification is None or not verification.repairable:
+        return None
+    if len(checkpoint.repairs) >= active.repair.max_repairs:
+        return None
+
+    step = RepairStep(
+        at_turn=run.agent.turns,
+        command=verification.command,
+        detail=verification.detail,
+        failures=verification.failures,
+    )
+    logger.warning(
+        "%s: the agent finished but `%s` fails, sending it back (%d/%d)",
+        run.task_id, step.command, len(checkpoint.repairs) + 1, active.repair.max_repairs,
+    )
+    return _continue_from(
+        checkpoint,
+        messages=with_note(checkpoint.messages, repair_note(step)),
+        repairs=[*checkpoint.repairs, step.to_dict()],
+    )
 
 
 def _config_for_stretch(
@@ -473,31 +553,18 @@ def _config_for_stretch(
 
 
 def _handoff(
-    task: Task, run: TaskRun, active: AgentConfig, store: CheckpointStore
+    task: Task, agent: AgentRun, active: AgentConfig, checkpoint: Checkpoint
 ) -> Optional[Checkpoint]:
-    """The checkpoint a stronger model should start from, or None if the run
-    should stand as it is."""
-    agent = run.agent
-    if agent is None or agent.stop_reason != StopReason.AGENT_LOOP:
+    """Strategy D: the next model up the ladder, when this one is stuck.
+
+    No other stop reason escalates: an API failure would follow the task to a
+    different model on the same API.
+    """
+    if agent.stop_reason != StopReason.AGENT_LOOP:
         return None
     stronger = next_model(active.escalation.ladder, active.model)
-    if stronger is None:
+    if not active.escalation.enabled or stronger is None:
         return None
-
-    # With nothing left to spend, the new model would be stopped before its
-    # first call and "stuck" would be reported as "out of budget".
-    if agent.turns >= active.max_turns:
-        return None
-    if active.max_total_tokens is not None and agent.total_tokens >= active.max_total_tokens:
-        return None
-    if active.max_cost_usd is not None and (
-        agent.cost_usd is None or agent.cost_usd >= active.max_cost_usd
-    ):
-        return None
-
-    checkpoint = store.latest(task.task_id)
-    if checkpoint is None or checkpoint.resumable:
-        return None  # the files were not captured, so there is nothing to hand over
 
     step = EscalationStep(
         from_model=active.model,
@@ -507,15 +574,12 @@ def _handoff(
         cost_usd=agent.cost_usd,
         usage=dict(agent.usage),
     )
+    logger.warning("%s: %s is stuck, handing over to %s", task.task_id, active.model, stronger)
     # The files, the turn count and the history carry over. The conversation
     # does not, and neither does the usage: those tokens are now on the step,
     # and left here they would be priced at the stronger model's rates.
-    return replace(
+    return _continue_from(
         checkpoint,
-        checkpoint_id=new_checkpoint_id(),
-        parent_checkpoint_id=checkpoint.checkpoint_id,
-        created_at=utc_now(),
-        status=IN_PROGRESS,
         model=stronger,
         agent_config=replace(active, model=stronger).to_dict(),
         messages=build_handoff_messages(
@@ -523,8 +587,6 @@ def _handoff(
         ),
         usage={},
         cost_usd=None,
-        summary="",
-        error="",
         escalations=[*checkpoint.escalations, step.to_dict()],
     )
 
@@ -551,6 +613,7 @@ def _recorder(
         parent_checkpoint_id=resume_from.checkpoint_id if resume_from else "",
         escalations=resume_from.escalations if resume_from else None,
         rollbacks=resume_from.rollbacks if resume_from else None,
+        repairs=resume_from.repairs if resume_from else None,
     )
 
 
@@ -562,6 +625,16 @@ def _run_setup(sandbox: Sandbox, task: Task, config: RunConfig) -> str:
         if not result.success:
             return f"setup step `{step}` exited {result.exit_code}: {tail(result)}"
     return ""
+
+
+def _verify(sandbox: Sandbox, task: Task, config: RunConfig) -> Optional[Verification]:
+    """None if the check itself broke: that says nothing about the agent, and a
+    finished run must not be lost to it."""
+    try:
+        return verify(sandbox, task, config.setup_timeout)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("could not check the work on %s: %s", task.task_id, exc)
+        return None
 
 
 def _collect(sandbox: Sandbox, base: Path, task: Task, config: RunConfig) -> Optional[Patch]:

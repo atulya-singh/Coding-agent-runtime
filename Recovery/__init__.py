@@ -1,4 +1,4 @@
-"""Phase 6: the recovery manager. Strategies A to D exist so far.
+"""Phase 6: the recovery manager. Strategies A to E exist so far.
 
 A leaf package on purpose. It imports nothing from Agent, Sandbox, Execution,
 Evaluation, State or Tasks, so every one of them can call into it without a
@@ -15,8 +15,9 @@ built so far, plus the failure taxonomy all six are written in:
                                             checkpoint (driven from Agent/run.py)
     D  escalate model        escalation.py  -- hand a stuck task to a stronger
                                             model (driven from Agent/run.py)
-    E  verifier-guided       \\  not built; the taxonomy is already shaped
-    F  restart               /  to describe what they would act on
+    E  verifier-guided       repair.py      -- show a finished agent the tests it
+                                            broke (driven from Agent/run.py)
+    F  restart               not built
 
 The split between A and B is the useful one. A is invisible to the agent by
 design -- a rate limit is not something it can act on, and telling it would only
@@ -46,6 +47,14 @@ from .escalation import (
     validate_escalation_policy,
 )
 from .failures import Failure, FailureType, classify, retry_after_seconds
+from .repair import (
+    DEFAULT_MAX_REPAIRS,
+    RepairPolicy,
+    RepairStep,
+    describe_failures,
+    repair_note,
+    validate_repair_policy,
+)
 from .retry import (
     DEFAULT_BASE_DELAY,
     DEFAULT_MAX_DELAY,
@@ -88,6 +97,12 @@ __all__ = [
     "next_model",
     "summarize_attempt",
     "DEFAULT_LADDER",
+    "RepairPolicy",
+    "RepairStep",
+    "validate_repair_policy",
+    "describe_failures",
+    "repair_note",
+    "DEFAULT_MAX_REPAIRS",
     "RetryPolicy",
     "RetryAttempt",
     "RetryLog",

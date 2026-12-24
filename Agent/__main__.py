@@ -35,7 +35,7 @@ from .client import API_KEY_NAME, ModelClient, ModelError
 from .config import AgentConfig, load_config, validate_config
 from .replay import ScriptedClient, replay_fix
 from .loop import total_tokens
-from .run import MAX_ROLLBACKS, RunConfig, TaskRun, run_task_with_escalation
+from .run import MAX_ROLLBACKS, RunConfig, TaskRun, run_task_with_recovery
 
 DATASET_DIR = Path(__file__).parent.parent / "Tasks" / "dataset"
 DEFAULT_CONFIG_PATH = Path(__file__).parent / "config.yaml"
@@ -54,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-escalation",
         action="store_true",
         help="leave a stuck run stuck instead of handing it to a stronger model",
+    )
+    parser.add_argument(
+        "--no-repair",
+        action="store_true",
+        help="take the agent's word that it is done instead of running the public tests",
     )
     parser.add_argument("--grade", action="store_true", help="grade each patch (a second container)")
     parser.add_argument("--dataset", default=str(DATASET_DIR))
@@ -96,10 +101,12 @@ def _load_agent_config(args) -> AgentConfig:
         config.model = args.model
     if args.max_turns is not None:
         config.max_turns = args.max_turns
-    # Also off for the oracle: it is promised to spend nothing, and a handoff
-    # would build a real client.
+    # Also off for the oracle: it is promised to spend nothing, a handoff would
+    # build a real client, and a script has no answer to being sent back.
     if args.no_escalation or args.replay:
         config.escalation = replace(config.escalation, enabled=False)
+    if args.no_repair or args.replay:
+        config.repair = replace(config.repair, enabled=False)
     return config
 
 
@@ -130,6 +137,15 @@ def _describe(run: TaskRun) -> str:
         lines.append(
             f"  escalated {step['from_model']} -> {step['to_model']} at turn {step['at_turn']}"
             f" ({step['reason']}), {_money(step['cost_usd'])} spent before it"
+        )
+    for step in run.repairs:
+        what = f"{len(step['failures'])} failing test(s)" if step["failures"] else "failed"
+        lines.append(f"  sent back at turn {step['at_turn']}: `{step['command']}` {what}")
+    if run.verification is not None:
+        lines.append(
+            "  checked   public tests pass"
+            if run.verification.passed
+            else f"  checked   `{run.verification.command}` still fails"
         )
     if agent.summary:
         lines.append(f"  said      {agent.summary.strip()[:160]}")
@@ -200,6 +216,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Said up front because it changes what a run can cost.
     above = agent_config.models_above() if store else []
     print(f"if stuck, escalates to {' -> '.join(above) if above else 'nothing'}")
+    repairs = agent_config.repair.max_repairs if store and agent_config.repair.enabled else 0
+    print(f"if its work fails the public tests, sent back up to {repairs} time(s)")
     for task, _ in tasks:
         print(f"  would run {task.task_id} [{task.category.value}] in {task.resource_limit.to_sandbox_config().image}")
     if args.dry_run:
@@ -264,7 +282,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 continue
 
         print(f"\n=== {task.task_id}  [{task.category.value}]")
-        run = run_task_with_escalation(
+        run = run_task_with_recovery(
             task,
             task_dir,
             client=ScriptedClient(replay_fix(task, repo), agent_config) if args.replay else client,
