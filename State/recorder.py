@@ -42,6 +42,7 @@ class CheckpointRecorder:
         provider: str = "",
         parent_checkpoint_id: str = "",
         escalations: Optional[List[dict]] = None,
+        rollbacks: Optional[List[dict]] = None,
     ):
         self.store = store
         self.sandbox = sandbox
@@ -49,9 +50,10 @@ class CheckpointRecorder:
         self.agent_config = agent_config or {}
         self.provenance = provenance or {}
         self.provider = provider
-        #: Fixed for this recorder's lifetime: a handoff ends the loop, and the
-        #: next model gets a recorder of its own.
+        #: Both fixed for this recorder's lifetime: a handoff or a rollback ends
+        #: the loop, and the next one gets a recorder of its own.
         self.escalations = list(escalations or [])
+        self.rollbacks = list(rollbacks or [])
         #: Set when resuming, so the recovered run's first checkpoint points back
         #: at the killed run's last one and the lineage survives the crash.
         self.last_checkpoint_id = parent_checkpoint_id
@@ -77,6 +79,7 @@ class CheckpointRecorder:
             retries=snapshot.retries,
             interventions=snapshot.interventions,
             escalations=self.escalations,
+            rollbacks=self.rollbacks,
             patch_sha256=patch_sha,
             patch_meta=patch_meta,
             patch_error=patch_error,

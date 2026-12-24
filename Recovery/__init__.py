@@ -11,7 +11,8 @@ built so far, plus the failure taxonomy all six are written in:
                                             helped: timeouts, drops, rate limits
     B  retry with context    context.py  -- name what the agent did wrong and
                                             hand it back: bad calls, loops
-    C  rollback              Agent/run.py   -- rebuild from the last checkpoint
+    C  rollback              rollback.py    -- rebuild from the last good
+                                            checkpoint (driven from Agent/run.py)
     D  escalate model        escalation.py  -- hand a stuck task to a stronger
                                             model (driven from Agent/run.py)
     E  verifier-guided       \\  not built; the taxonomy is already shaped
@@ -58,6 +59,7 @@ from .retry import (
     retry_call,
     validate_policy,
 )
+from .rollback import RollbackStep, fatal_call, rollback_note, with_note
 
 __all__ = [
     "FailureType",
@@ -76,6 +78,10 @@ __all__ = [
     "DEFAULT_FAILURE_THRESHOLD",
     "DEFAULT_MAX_NUDGES",
     "DEFAULT_WINDOW",
+    "RollbackStep",
+    "fatal_call",
+    "rollback_note",
+    "with_note",
     "EscalationPolicy",
     "EscalationStep",
     "validate_escalation_policy",

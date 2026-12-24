@@ -276,7 +276,10 @@ class AgentLoop:
         prior_interventions = list(prior.get("interventions") or [])
 
         def retries() -> List[dict]:
-            return prior_retries + self._client_retries()
+            # A rollback resumes with the same client, whose log still holds
+            # retries the checkpoint already carried. Entries are timestamped,
+            # so an equal one is the same retry and not a second like it.
+            return prior_retries + [r for r in self._client_retries() if r not in prior_retries]
 
         def interventions() -> List[dict]:
             return prior_interventions + self.advisor.interventions

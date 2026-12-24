@@ -297,8 +297,7 @@ sandbox times out, `Sandbox` destroys the container -- killing `docker exec` on
 the host leaves the process running inside, so tearing it down is the only way
 to stop it. By the time the failure surfaces there is nothing left to call
 again, and recovering from one means rebuilding from a checkpoint rather than
-repeating a call. That is the run-level operation `--resume` already performs,
-and wiring it to happen automatically belongs with Strategies C and F, not here.
+repeating a call. That is a run-level operation: Strategy C, below.
 
 The policy lives in `Agent/config.yaml` rather than in code, because how hard a
 harness retries changes what its reported success rate means -- so it is
@@ -355,6 +354,19 @@ going nowhere, not to override one that has arrived.
 still reach the model as ordinary tool results; the harness just never comments
 and never ends a run for looping. `python -m Recovery --config Agent/config.yaml`
 prints both policies and the exact call-by-call verdict the thresholds produce.
+
+### C: rebuilding when the container dies
+
+A command that times out takes the container with it. The run then goes back to
+the newest checkpoint that has its files, builds a new container from it, and
+carries on, at most five times (`--max-rollbacks` changes that; 0 turns it off).
+
+- **Only the lost turn is undone.** The files and the conversation return to the
+  turn before it.
+- **The agent is told** which call was lost and why, because its rewound
+  conversation no longer shows it.
+- **The lost turn still counts** towards tokens, cost and `max_turns`.
+- **Each rollback is on the record**, in `rollbacks` on the run and the grade.
 
 ### D: handing a stuck task to a stronger model
 

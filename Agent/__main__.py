@@ -121,6 +121,11 @@ def _describe(run: TaskRun) -> str:
         f"  tokens {total_tokens(run.usage)}"
         f"  cost {_money(run.cost_usd)}",
     ]
+    for step in run.rollbacks:
+        lines.append(
+            f"  rebuilt   container lost at turn {step['from_turn']}, back to turn {step['to_turn']}"
+            + (f" -- {step['error'][:100]}" if step["error"] else "")
+        )
     for step in run.escalations:
         lines.append(
             f"  escalated {step['from_model']} -> {step['to_model']} at turn {step['at_turn']}"

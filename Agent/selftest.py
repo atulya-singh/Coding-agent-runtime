@@ -23,6 +23,7 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional
 
+from Evaluation.patch import Patch, apply_patch
 from Evaluation.result import Outcome
 from Evaluation.selftest import Checks
 from Execution.tools.base import ToolResult
@@ -30,6 +31,7 @@ from Recovery.context import ContextPolicy
 from Recovery.escalation import EscalationPolicy
 from Recovery.retry import RetryAttempt, RetryLog
 from State.checkpoint import Checkpoint
+from State.recorder import CheckpointRecorder
 from State.store import CheckpointStore
 from Tasks.harness import DEFAULT_REPO_CACHE, ensure_repo, file_at_commit
 from Tasks.loader import discover_task_dirs, load_task
@@ -424,8 +426,9 @@ def check_sandbox_gone(c: Checks) -> None:
 
 
 class FakeStore:
-    """Stands in for CheckpointStore: only `.latest` is used by
-    `run_task_with_rollback`, so that is the only thing this fakes."""
+    """Counts reads, for runs that must not touch the store at all, and serves
+    one fixed checkpoint. Anything that really recovers is tested on a real
+    CheckpointStore: a fake one once hid that rollback never fired."""
 
     def __init__(self, checkpoint: Optional[Checkpoint] = None):
         self.checkpoint = checkpoint
@@ -465,66 +468,218 @@ def _finished(task: Task, summary: str = "fixed it") -> TaskRun:
     )
 
 
+class FakeSandbox:
+    """A container that is only a dict of files, for the real recorder to copy."""
+
+    def __init__(self, files: dict):
+        self.container_id = "abc123"
+        self.files = dict(files)
+
+    def collect_results(self, dest: str) -> Path:
+        for name, text in self.files.items():
+            path = Path(dest) / "repository" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return Path(dest)
+
+
+class FileToolset(FakeToolset):
+    """write_file edits the FakeSandbox; run_tests kills it, as a timeout would."""
+
+    SPECS = FakeToolset.SPECS + [
+        {"name": "write_file", "description": "", "input_schema": {"type": "object"}}
+    ]
+
+    def __init__(self, sandbox: FakeSandbox):
+        super().__init__()
+        self.sandbox = sandbox
+
+    def call(self, tool_name, arguments=None) -> ToolResult:
+        if tool_name == "write_file":
+            self.sandbox.files[arguments["path"]] = arguments["content"]
+        if tool_name == "run_tests":
+            self.sandbox.container_id = None
+            return ToolResult(tool=tool_name, success=False, error="command timed out after 5s: slow")
+        return super().call(tool_name, arguments)
+
+
+class RebuildingRunTask:
+    """run_task without Docker: the real loop, recorder, store and patch replay.
+
+    What run_task saves when a container dies is what a rollback has to cope
+    with, so none of that part may be faked.
+    """
+
+    BASE = {"a.py": "original\n"}
+
+    def __init__(self):
+        self.resumed: List[Optional[Checkpoint]] = []
+        self.sandboxes: List[FakeSandbox] = []
+
+    def __call__(
+        self, task, task_dir, client=None, agent_config=None, repo=None,
+        config=None, store=None, resume_from=None,
+    ) -> TaskRun:
+        with tempfile.TemporaryDirectory() as workspace:
+            base, tree = Path(workspace) / "base", Path(workspace) / "tree"
+            for root in (base, tree):
+                root.mkdir()
+                for name, text in self.BASE.items():
+                    (root / name).write_text(text, encoding="utf-8")
+            if resume_from is not None and resume_from.patch_text:
+                apply_patch(Patch.from_text(resume_from.patch_text), tree)
+            sandbox = FakeSandbox(
+                {path.name: path.read_text(encoding="utf-8") for path in tree.iterdir() if path.is_file()}
+            )
+            self.resumed.append(resume_from)
+            self.sandboxes.append(sandbox)
+            recorder = CheckpointRecorder(
+                store, sandbox, base,
+                parent_checkpoint_id=resume_from.checkpoint_id if resume_from else "",
+                rollbacks=resume_from.rollbacks if resume_from else None,
+            )
+            agent = AgentLoop(
+                task, FileToolset(sandbox), client, client.config, on_turn=recorder,
+                resume_from=resume_from.resume_state() if resume_from else None,
+            ).run()
+            return TaskRun(
+                task_id=task.task_id,
+                agent=agent,
+                rollbacks=list(resume_from.rollbacks) if resume_from else [],
+            )
+
+
+def write_turn(path: str, content: str) -> ModelResponse:
+    return tool_turn("write_file", {"path": path, "content": content}, f"tu_{path}")
+
+
+def fatal_turn() -> ModelResponse:
+    return tool_turn("run_tests", {"command": "slow"}, "tu_slow")
+
+
+def roll_back(script: list, max_rollbacks: int = 5, client=None, store=None, resume_from=None):
+    store = store or CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-")))
+    client = client or ScriptedClient(script, AgentConfig(pricing={DEFAULT_MODEL: ModelPricing(1.0, 1.0)}))
+    runner = RebuildingRunTask()
+    run = run_task_with_rollback(
+        sample_task(), Path("."), client=client, max_rollbacks=max_rollbacks,
+        store=store, resume_from=resume_from, run_fn=runner,
+    )
+    return run, runner, store, client
+
+
 def check_rollback_recovers(c: Checks) -> None:
     """The core claim: a container that dies mid-run is rebuilt from the last
-    checkpoint and keeps going, without the caller doing anything about it."""
-    task = sample_task()
-    attempts = ScriptedRunTask([_died(task), _died(task), _finished(task)])
-    checkpoint = Checkpoint(task_id=task.task_id, checkpoint_id="cp1")
-    store = FakeStore(checkpoint)
-
-    run = run_task_with_rollback(
-        task, Path("."), max_rollbacks=5, store=store, run_fn=attempts
+    good checkpoint and keeps going, without the caller doing anything about it."""
+    run, runner, store, client = roll_back(
+        [write_turn("a.py", "fixed\n"), fatal_turn(), write_turn("b.py", "new\n"), finish_turn()]
+    )
+    c.equal("the run finishes after losing its container", run.agent.stop_reason, StopReason.FINISHED)
+    c.equal("in one rebuild", len(runner.resumed), 2)
+    c.equal(
+        "with the work from before the loss still there",
+        runner.sandboxes[1].files,
+        {"a.py": "fixed\n", "b.py": "new\n"},
     )
 
-    c.equal("the run finishes once the sandbox stops dying", run.agent.stop_reason, StopReason.FINISHED)
-    c.equal("it took exactly the deaths it needed to recover from", len(attempts.calls), 3)
-    c.equal("the first attempt is fresh -- no checkpoint yet", attempts.calls[0], None)
-    c.equal("every retry after that resumes from the checkpoint", attempts.calls[1:], [checkpoint, checkpoint])
+    resumed = client.seen_messages[2]
+    notes = [block["text"] for block in resumed[-1]["content"] if block["type"] == "text"]
+    c.equal("the conversation goes back to before the lost turn", len(resumed), 3)
+    c.check(
+        "and the agent is told which call was lost",
+        len(notes) == 1 and "run_tests" in notes[0] and "timed out after 5s: slow" in notes[0],
+        str(notes),
+    )
+    c.equal("tool results still come first", resumed[-1]["content"][0]["type"], "tool_result")
+
+    c.equal("the lost turn still counts as a turn", run.agent.turns, 4)
+    c.equal("and its tokens are still paid for", run.agent.total_tokens, 4 * 150)
+    c.check("and priced", abs(run.cost_usd - 600 / 1_000_000) < 1e-12, str(run.cost_usd))
+    c.equal(
+        "calls that were undone are not in the history",
+        [call["tool"] for call in run.agent.tool_calls],
+        ["write_file", "write_file"],
+    )
+    step = run.rollbacks[0]
+    c.equal(
+        "the rollback is on the record",
+        (len(run.rollbacks), step["from_turn"], step["to_turn"], step["tool"]),
+        (1, 2, 1, "run_tests"),
+    )
+    c.equal("and reaches the grade", run.agent_record()["rollbacks"], run.rollbacks)
+    c.equal("and the checkpoint on disk", store.latest(run.task_id).rollbacks, run.rollbacks)
+
+
+def check_rollback_on_the_first_turn(c: Checks) -> None:
+    run, runner, _, client = roll_back([fatal_turn(), finish_turn()])
+    c.equal("losing the very first turn is recovered too", run.agent.stop_reason, StopReason.FINISHED)
+    text = " ".join(block["text"] for block in client.seen_messages[1][0]["content"])
+    c.check(
+        "the task is still there, beside the note",
+        sample_task().description in text and "container was lost" in text,
+        text,
+    )
 
 
 def check_rollback_gives_up_at_the_limit(c: Checks) -> None:
     """A sandbox that never recovers is reported honestly, not retried forever."""
-    task = sample_task()
-    attempts = ScriptedRunTask([_died(task), _died(task), _died(task)])
-    store = FakeStore(Checkpoint(task_id=task.task_id))
-
-    run = run_task_with_rollback(
-        task, Path("."), max_rollbacks=2, store=store, run_fn=attempts
-    )
-
+    run, runner, _, _ = roll_back([fatal_turn() for _ in range(9)], max_rollbacks=2)
     c.equal("the last dead attempt is returned rather than raised", run.agent.stop_reason, StopReason.SANDBOX_GONE)
-    c.equal("exactly the first attempt plus the rollback budget, no more", len(attempts.calls), 3)
+    c.equal("exactly the first attempt plus the rollback budget, no more", len(runner.resumed), 3)
+    c.equal("every rollback is recorded", len(run.rollbacks), 2)
+    c.equal("and every lost turn counted", run.agent.total_tokens, 3 * 150)
+
+    _, runner, _, _ = roll_back([fatal_turn()], max_rollbacks=0)
+    c.equal("a budget of zero turns it off", len(runner.resumed), 1)
 
 
-def check_rollback_needs_a_checkpoint(c: Checks) -> None:
-    """Nothing on disk to rebuild from ends the attempt -- it must never mean
-    silently starting over and calling that a recovery."""
+def check_rollback_needs_a_good_checkpoint(c: Checks) -> None:
+    """Nothing safe on disk ends the attempt -- it must never mean silently
+    starting over, or picking up some other run's work."""
     task = sample_task()
+    store = CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-")))
     attempts = ScriptedRunTask([_died(task), _finished(task)])  # would recover, if given the chance
-    store = FakeStore(None)
+    run_task_with_rollback(task, Path("."), store=store, run_fn=attempts)
+    c.equal("an empty store: only the first attempt is made", len(attempts.calls), 1)
 
-    run = run_task_with_rollback(
-        task, Path("."), max_rollbacks=5, store=store, run_fn=attempts
-    )
-
-    c.equal("the run ends on the dead attempt", run.agent.stop_reason, StopReason.SANDBOX_GONE)
-    c.equal("only the first attempt is made", len(attempts.calls), 1)
-
-
-def check_rollback_respects_an_unresumable_checkpoint(c: Checks) -> None:
-    """A checkpoint that refuses to be resumed is treated the same as none."""
-    task = sample_task()
+    store.save(Checkpoint(task_id=task.task_id, step=3, messages=[{"role": "user", "content": "x"}]))
+    store.save(Checkpoint(task_id=task.task_id, step=1, patch_error="the diff could not be taken"))
     attempts = ScriptedRunTask([_died(task), _finished(task)])
-    refused = Checkpoint(task_id=task.task_id, patch_error="the diff could not be taken")
-    store = FakeStore(refused)
+    run_task_with_rollback(task, Path("."), store=store, run_fn=attempts)
+    c.equal("a good checkpoint from an unrelated run is not used", len(attempts.calls), 1)
 
-    c.check("the checkpoint really does refuse", bool(refused.resumable))
-    run = run_task_with_rollback(
-        task, Path("."), max_rollbacks=5, store=store, run_fn=attempts
-    )
-    c.equal("it is not used to resume", run.agent.stop_reason, StopReason.SANDBOX_GONE)
-    c.equal("only the first attempt is made", len(attempts.calls), 1)
+
+def check_rollback_counts_retries_once(c: Checks) -> None:
+    """The same client carries on after a rollback, with its log still full."""
+    client = ScriptedClient([write_turn("a.py", "x\n"), fatal_turn(), finish_turn()])
+    client.retry_log = RetryLog([RetryAttempt("messages.create", 1, "rate_limit", "429", 2.0)])
+    run, _, _, _ = roll_back([], client=client)
+    c.equal("one retry is still one after a rollback", len(run.agent.retries), 1)
+
+
+def check_rollback_survives_a_crash(c: Checks) -> None:
+    """Killed after the container was lost, while the new one was being built."""
+
+    class KilledOnRebuild(RebuildingRunTask):
+        def __call__(self, *args, **kwargs):
+            if self.resumed:
+                raise KeyboardInterrupt
+            return super().__call__(*args, **kwargs)
+
+    store = CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-")))
+    try:
+        run_task_with_rollback(
+            sample_task(), Path("."), store=store, run_fn=KilledOnRebuild(),
+            client=ScriptedClient([write_turn("a.py", "fixed\n"), fatal_turn()]),
+        )
+        c.check("the kill happened", False)
+    except KeyboardInterrupt:
+        pass
+    saved = store.latest(sample_task().task_id)
+    c.equal("the latest checkpoint can be resumed", saved.resumable, "")
+    run, runner, _, _ = roll_back([finish_turn()], store=store, resume_from=saved)
+    c.equal("with the files", runner.sandboxes[0].files, {"a.py": "fixed\n"})
+    c.equal("and the rollback still on the record", len(run.rollbacks), 1)
 
 
 def check_rollback_ignores_other_stop_reasons(c: Checks) -> None:
@@ -1252,8 +1407,10 @@ def run_offline(c: Checks) -> None:
     check_sandbox_gone(c)
     check_rollback_recovers(c)
     check_rollback_gives_up_at_the_limit(c)
-    check_rollback_needs_a_checkpoint(c)
-    check_rollback_respects_an_unresumable_checkpoint(c)
+    check_rollback_on_the_first_turn(c)
+    check_rollback_needs_a_good_checkpoint(c)
+    check_rollback_counts_retries_once(c)
+    check_rollback_survives_a_crash(c)
     check_rollback_ignores_other_stop_reasons(c)
     check_rollback_needs_no_store(c)
     check_rollback_handles_missing_agent(c)
@@ -1376,6 +1533,40 @@ def run_live_escalation(c: Checks, dataset_dir: Path, repo_cache: Path) -> None:
     c.equal("and the grade shows the handoff", len(run.evaluation.agent["escalations"]), 1)
 
 
+def run_live_rollback(c: Checks, dataset_dir: Path, repo_cache: Path) -> None:
+    """A real command times out, taking a real container with it."""
+    # Not the first task: container names come from the task id, and this may
+    # run beside another suite that uses that one.
+    task_dir = discover_task_dirs(dataset_dir)[1]
+    task = load_task(task_dir)
+    repo = ensure_repo(
+        task.repository, repo_cache, [task.commit, task.reference_commit], quiet=True
+    )
+    script = [
+        tool_turn("write_file", {"path": "NOTES.txt", "content": "before the timeout\n"}, "tu_w"),
+        tool_turn("run_command", {"command": "sleep 60", "timeout": 2}, "tu_slow"),
+    ]
+    run = run_task_with_rollback(
+        task,
+        task_dir,
+        client=ScriptedClient(script + replay_fix(task, repo)),
+        repo=repo,
+        config=RunConfig(repo_cache=repo_cache, grade=True, quiet=True),
+        store=CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-"))),
+    )
+    if not c.check("the container was rebuilt", not run.infrastructure_error, run.infrastructure_error):
+        return
+    c.equal("after one rollback", [step["tool"] for step in run.rollbacks], ["run_command"])
+    c.check("caused by the timeout", "sleep 60" in run.rollbacks[0]["error"], str(run.rollbacks))
+    c.equal("the agent went on to finish", run.agent.stop_reason, StopReason.FINISHED)
+    c.equal(
+        "the final diff holds the work from both containers",
+        run.patch.files,
+        sorted(["NOTES.txt", *task.reference_paths]),
+    )
+    c.equal("it grades as solved", run.evaluation.outcome, Outcome.SOLVED)
+
+
 # ---- entry point -----------------------------------------------------------
 
 
@@ -1401,6 +1592,8 @@ def main(argv=None) -> int:
         run_end_to_end(c, args.task_ids, Path(args.dataset), Path(args.repo_cache))
         print("\n=== escalation: a stuck agent hands over across two real containers")
         run_live_escalation(c, Path(args.dataset), Path(args.repo_cache))
+        print("\n=== rollback: a timeout kills a real container mid-run")
+        run_live_rollback(c, Path(args.dataset), Path(args.repo_cache))
 
     total = len(c.results)
     failed = len(c.failures)

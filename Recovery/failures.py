@@ -112,8 +112,8 @@ _BY_NAME = {
     # because killing `docker exec` on the host leaves the process running
     # inside. So by the time this is classified there is nothing left to call
     # into, and repeating the call is not a recovery -- rebuilding from a
-    # checkpoint is. That is a run-level operation and is not part of this
-    # slice; `python -m Agent <task> --resume` does it by hand today.
+    # checkpoint is. That is a run-level operation: Strategy C, in
+    # Agent.run.run_task_with_rollback.
     "ToolTimeoutError": (FailureType.TOOL_TIMEOUT, False),
     "SandboxToolError": (FailureType.COMMAND_FAILURE, False),
 }

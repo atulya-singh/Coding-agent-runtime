@@ -34,7 +34,9 @@ from uuid import uuid4
 #: split -- what the harness had to tell the agent about its own behaviour.
 #: 4: `escalations` added. Without it a run killed after a handoff would resume
 #: on the wrong model and forget what the earlier models had spent.
-CHECKPOINT_VERSION = 4
+#: 5: `rollbacks` added, so a run that lost its container and was then killed
+#: does not resume as one that never lost it.
+CHECKPOINT_VERSION = 5
 
 #: Status of a checkpoint taken mid-run. Every other value is an Agent.loop
 #: StopReason -- the two share one field so that "still going" and "ended, here
@@ -93,6 +95,8 @@ class Checkpoint:
     #: dicts). `usage` and `cost_usd` above cover only the current model's
     #: stretch; each earlier stretch is here, priced at its own model's rates.
     escalations: List[dict] = field(default_factory=list)
+    #: Times the container was lost and rebuilt (Recovery RollbackStep dicts).
+    rollbacks: List[dict] = field(default_factory=list)
 
     patch_sha256: str = ""
     patch_meta: dict = field(default_factory=dict)
@@ -162,6 +166,7 @@ class Checkpoint:
             "retries": self.retries,
             "interventions": self.interventions,
             "escalations": self.escalations,
+            "rollbacks": self.rollbacks,
             "patch_sha256": self.patch_sha256,
             "patch_meta": self.patch_meta,
             "patch_error": self.patch_error,
@@ -192,6 +197,7 @@ class Checkpoint:
             retries=data.get("retries") or [],
             interventions=data.get("interventions") or [],
             escalations=data.get("escalations") or [],
+            rollbacks=data.get("rollbacks") or [],
             patch_sha256=str(data.get("patch_sha256", "")),
             patch_meta=data.get("patch_meta") or {},
             patch_error=str(data.get("patch_error", "")),
@@ -207,6 +213,8 @@ class Checkpoint:
             line += f"  {len(self.retries)} retried"
         if self.interventions:
             line += f"  {len(self.interventions)} nudged"
+        if self.rollbacks:
+            line += f"  {len(self.rollbacks)} rolled back"
         if self.escalations:
             line += f"  escalated to {self.model}"
         if self.patch_error:

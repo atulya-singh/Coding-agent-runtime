@@ -160,6 +160,19 @@ class CheckpointStore:
             chain.append(parent)
         return list(reversed(chain))
 
+    def latest_resumable(self, task_id: str) -> Optional[Checkpoint]:
+        """The newest checkpoint in the current run that can be continued.
+
+        Not always `latest`: a run whose container died ends on a checkpoint
+        that has the conversation but not the files, and that one refuses to be
+        resumed. Walks the parent chain, so an earlier run of the same task is
+        never picked up by mistake.
+        """
+        for checkpoint in reversed(self.history(task_id)):
+            if not checkpoint.resumable:
+                return checkpoint
+        return None
+
     # ---- housekeeping ------------------------------------------------------
 
     def task_ids(self) -> List[str]:

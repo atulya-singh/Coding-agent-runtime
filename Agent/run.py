@@ -43,6 +43,7 @@ from Evaluation.patch import Patch, apply_patch, collect_patch
 from Evaluation.result import EvaluationResult
 from Execution.sandbox_tools import SandboxToolset
 from Recovery.escalation import EscalationStep, next_model, summarize_attempt
+from Recovery.rollback import RollbackStep, fatal_call, rollback_note, with_note
 from Sandbox import Sandbox
 from State.checkpoint import IN_PROGRESS, Checkpoint, new_checkpoint_id, utc_now
 from State.recorder import CheckpointRecorder
@@ -102,6 +103,8 @@ class TaskRun:
     #: first. `model` and `agent` describe the last model to work on the task;
     #: the totals below cover every model that did.
     escalations: List[dict] = field(default_factory=list)
+    #: Times the container was lost and rebuilt (Recovery.RollbackStep dicts).
+    rollbacks: List[dict] = field(default_factory=list)
 
     @property
     def usage(self) -> dict:
@@ -137,6 +140,8 @@ class TaskRun:
         lineage = {
             "checkpoint_id": self.checkpoint_id,
             "resumed_from": self.resumed_from,
+            # Likewise a run that lost its container and one that did not.
+            "rollbacks": self.rollbacks,
             # A task the first model solved and one it needed rescuing from are
             # different results about that model.
             "escalations": self.escalations,
@@ -175,6 +180,7 @@ class TaskRun:
             "checkpoint_id": self.checkpoint_id,
             "resumed_from": self.resumed_from,
             "escalations": self.escalations,
+            "rollbacks": self.rollbacks,
             "usage": self.usage,
             "total_tokens": total_tokens(self.usage),
             "cost_usd": self.cost_usd,
@@ -208,6 +214,7 @@ def run_task(
         model=agent_config.model,
         resumed_from=resume_from.checkpoint_id if resume_from else "",
         escalations=list(resume_from.escalations) if resume_from else [],
+        rollbacks=list(resume_from.rollbacks) if resume_from else [],
     )
     started = time.monotonic()
 
@@ -303,8 +310,8 @@ def run_task_with_rollback(
     run_fn: Callable[..., TaskRun] = run_task,
 ) -> TaskRun:
     """Strategy C: attempt the task, and if the sandbox dies out from under it
-    (StopReason.SANDBOX_GONE), automatically rebuild from the last checkpoint
-    and keep going -- up to `max_rollbacks` times -- instead of returning a
+    (StopReason.SANDBOX_GONE), automatically rebuild from the last good
+    checkpoint and keep going -- up to `max_rollbacks` times -- instead of returning a
     dead run. Any other stop reason is returned as-is, unjudged.
 
     `run_fn` defaults to `run_task` and exists so a test can substitute a
@@ -316,22 +323,66 @@ def run_task_with_rollback(
         # Nothing to roll back to without checkpoints -- one attempt, same as run_task.
         return run_fn(task, task_dir, client, agent_config, repo, config, store, resume_from)
 
+    started = time.monotonic()
     rollbacks = 0
     while True:
         run = run_fn(task, task_dir, client, agent_config, repo, config, store, resume_from)
 
         if run.agent is None or run.agent.stop_reason != StopReason.SANDBOX_GONE:
-            return run  # agent decided, hit a limit, refused -- not ours to retry
+            break  # agent decided, hit a limit, refused -- not ours to retry
 
         if rollbacks >= max_rollbacks:
-            return run  # out of budget; report the last attempt honestly
+            break  # out of budget; report the last attempt honestly
 
-        checkpoint = store.latest(task.task_id)
-        if checkpoint is None or checkpoint.resumable:
-            return run  # nothing safe to roll back to
+        # Not `latest`: that is the dead run's own final checkpoint, which has no
+        # files in it and refuses to be resumed.
+        checkpoint = store.latest_resumable(task.task_id)
+        if checkpoint is None:
+            break  # nothing safe to roll back to
 
-        resume_from = checkpoint
+        resume_from = _rolled_back(checkpoint, run.agent)
+        # Saved before the rebuild, so a crash during it can still be resumed.
+        store.save(resume_from)
         rollbacks += 1
+        logger.warning(
+            "%s: the container was lost at turn %d, rebuilding from turn %d (%d/%d)",
+            task.task_id, run.agent.turns, checkpoint.step, rollbacks, max_rollbacks,
+        )
+
+    if rollbacks:
+        run.duration_ms = (time.monotonic() - started) * 1000
+    return run
+
+
+def _rolled_back(checkpoint: Checkpoint, dead: AgentRun) -> Checkpoint:
+    """`checkpoint`, charged for the turn that was lost and with the agent told.
+
+    The files, conversation and tool history go back. What the lost turn used
+    does not: its tokens were paid for and its turn was taken, and forgetting
+    that would understate the cost and stretch the budgets.
+    """
+    tool, error = fatal_call(dead.tool_calls, dead.turns)
+    step = RollbackStep(
+        from_turn=dead.turns,
+        to_turn=checkpoint.step,
+        checkpoint_id=checkpoint.checkpoint_id,
+        tool=tool,
+        error=error,
+    )
+    return replace(
+        checkpoint,
+        checkpoint_id=new_checkpoint_id(),
+        parent_checkpoint_id=checkpoint.checkpoint_id,
+        created_at=utc_now(),
+        status=IN_PROGRESS,
+        step=dead.turns,
+        messages=with_note(checkpoint.messages, rollback_note(step)),
+        usage=dict(dead.usage),
+        cost_usd=dead.cost_usd,
+        retries=list(dead.retries),
+        interventions=list(dead.interventions),
+        rollbacks=[*checkpoint.rollbacks, step.to_dict()],
+    )
 
 
 def run_task_with_escalation(
@@ -499,6 +550,7 @@ def _recorder(
         provider=PROVIDER,
         parent_checkpoint_id=resume_from.checkpoint_id if resume_from else "",
         escalations=resume_from.escalations if resume_from else None,
+        rollbacks=resume_from.rollbacks if resume_from else None,
     )
 
 
