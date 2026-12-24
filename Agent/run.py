@@ -43,7 +43,8 @@ from Evaluation.patch import Patch, apply_patch, collect_patch
 from Evaluation.result import EvaluationResult
 from Execution.sandbox_tools import SandboxToolset
 from Recovery.escalation import EscalationStep, next_model, summarize_attempt
-from Recovery.repair import RepairStep, repair_note
+from Recovery.repair import RepairStep, describe_failures, repair_note
+from Recovery.restart import FAILED_CHECKS, RestartStep, restart_summary
 from Recovery.rollback import RollbackStep, fatal_call, rollback_note, with_note
 from Sandbox import Sandbox
 from State.checkpoint import IN_PROGRESS, Checkpoint, new_checkpoint_id, utc_now
@@ -114,6 +115,9 @@ class TaskRun:
     #: dicts), and the check after its last finish. None if nothing was checked.
     repairs: List[dict] = field(default_factory=list)
     verification: Optional[Verification] = None
+    #: Times the task was started over with its files kept (Recovery.RestartStep
+    #: dicts).
+    restarts: List[dict] = field(default_factory=list)
 
     @property
     def usage(self) -> dict:
@@ -157,6 +161,7 @@ class TaskRun:
             # And one that was right first time from one that had to be told.
             "repairs": self.repairs,
             "verification": self.verification.to_dict() if self.verification else None,
+            "restarts": self.restarts,
         }
         run = self.agent
         if run is None:
@@ -195,6 +200,7 @@ class TaskRun:
             "rollbacks": self.rollbacks,
             "repairs": self.repairs,
             "verification": self.verification.to_dict() if self.verification else None,
+            "restarts": self.restarts,
             "usage": self.usage,
             "total_tokens": total_tokens(self.usage),
             "cost_usd": self.cost_usd,
@@ -230,6 +236,7 @@ def run_task(
         escalations=list(resume_from.escalations) if resume_from else [],
         rollbacks=list(resume_from.rollbacks) if resume_from else [],
         repairs=list(resume_from.repairs) if resume_from else [],
+        restarts=list(resume_from.restarts) if resume_from else [],
     )
     started = time.monotonic()
 
@@ -419,13 +426,14 @@ def run_task_with_recovery(
     """Attempt the task with every run-level recovery strategy in play.
 
     Each pass runs one stretch, with Strategy C inside it. How the stretch ended
-    decides what happens next, and at most one of these applies:
+    decides what happens next, and the first of these that applies is used:
 
         E  the agent finished but its work fails a check  -> show it the failures
         D  the agent got stuck                            -> a stronger model
+        F  neither of those can help any more             -> start over, files kept
 
-    Either one produces a checkpoint, which the next stretch starts from. If
-    neither applies, the run stands as it is.
+    Each one produces a checkpoint, which the next stretch starts from. If none
+    applies, the run stands as it is.
 
     The limits in `agent_config` bound the attempt at the task, not each
     stretch: turns carry over, and a stronger model gets the budget that is left.
@@ -477,7 +485,11 @@ def _next_stretch(
     checkpoint = store.latest(task.task_id)
     if checkpoint is None or checkpoint.patch_error:
         return None  # the files were not captured, so there is nothing to continue
-    return _repair(run, active, checkpoint) or _handoff(task, run.agent, active, checkpoint)
+    return (
+        _repair(run, active, checkpoint)
+        or _handoff(task, run.agent, active, checkpoint)
+        or _restart(task, run, active, checkpoint)
+    )
 
 
 def _has_budget_left(agent: AgentRun, active: AgentConfig) -> bool:
@@ -512,12 +524,7 @@ def _repair(run: TaskRun, active: AgentConfig, checkpoint: Checkpoint) -> Option
     if len(checkpoint.repairs) >= active.repair.max_repairs:
         return None
 
-    step = RepairStep(
-        at_turn=run.agent.turns,
-        command=verification.command,
-        detail=verification.detail,
-        failures=verification.failures,
-    )
+    step = _repair_step(run)
     logger.warning(
         "%s: the agent finished but `%s` fails, sending it back (%d/%d)",
         run.task_id, step.command, len(checkpoint.repairs) + 1, active.repair.max_repairs,
@@ -526,6 +533,53 @@ def _repair(run: TaskRun, active: AgentConfig, checkpoint: Checkpoint) -> Option
         checkpoint,
         messages=with_note(checkpoint.messages, repair_note(step)),
         repairs=[*checkpoint.repairs, step.to_dict()],
+    )
+
+
+def _repair_step(run: TaskRun) -> RepairStep:
+    return RepairStep(
+        at_turn=run.agent.turns,
+        command=run.verification.command,
+        detail=run.verification.detail,
+        failures=run.verification.failures,
+    )
+
+
+def _restart(
+    task: Task, run: TaskRun, active: AgentConfig, checkpoint: Checkpoint
+) -> Optional[Checkpoint]:
+    """Strategy F: the same model and the same files, with a new conversation.
+
+    Called last, so a stuck run here has no stronger model to go to and a failed
+    check here has no repairs left.
+    """
+    policy = active.restart
+    if not policy.enabled or len(checkpoint.restarts) >= policy.max_restarts:
+        return None
+
+    failures = ""
+    if run.agent.stop_reason in (StopReason.AGENT_LOOP, StopReason.MAX_OUTPUT_TOKENS):
+        reason = run.agent.stop_reason.value
+    elif run.verification is not None and run.verification.repairable:
+        reason = FAILED_CHECKS
+        failures = describe_failures(_repair_step(run))
+    else:
+        return None
+
+    step = RestartStep(reason=reason, model=active.model, at_turn=run.agent.turns)
+    logger.warning(
+        "%s: starting over with the files kept (%s, %d/%d)",
+        task.task_id, reason, len(checkpoint.restarts) + 1, policy.max_restarts,
+    )
+    # Usage stays, unlike in a handoff: it is the same model at the same rates,
+    # and the budgets have to keep counting.
+    return _continue_from(
+        checkpoint,
+        messages=build_handoff_messages(
+            task,
+            restart_summary(reason, checkpoint.tool_calls, checkpoint.interventions, failures),
+        ),
+        restarts=[*checkpoint.restarts, step.to_dict()],
     )
 
 
@@ -614,6 +668,7 @@ def _recorder(
         escalations=resume_from.escalations if resume_from else None,
         rollbacks=resume_from.rollbacks if resume_from else None,
         repairs=resume_from.repairs if resume_from else None,
+        restarts=resume_from.restarts if resume_from else None,
     )
 
 

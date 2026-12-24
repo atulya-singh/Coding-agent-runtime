@@ -45,9 +45,10 @@ def build_initial_messages(task: Task) -> list:
 
 
 def build_handoff_messages(task: Task, summary: str) -> list:
-    """The opening message for a model taking over from a stuck one.
+    """The opening message for an agent taking over from an earlier attempt,
+    whether it is a stronger model or the same one starting over.
 
-    The task is word for word what the first model was given. The harness's note
+    The task is word for word what the first agent was given. The harness's note
     sits in its own block, so it is visibly not part of the task.
     """
     return [

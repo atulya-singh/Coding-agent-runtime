@@ -80,18 +80,24 @@ def next_model(ladder: List[str], current: str) -> Optional[str]:
     return ladder[position + 1]
 
 
-def summarize_attempt(tool_calls: List[dict], interventions: List[dict]) -> str:
-    """A short note for the stronger model: what was tried, and what failed.
+#: How the summary opens unless the caller has a different story to tell.
+STUCK_OPENING = "A previous attempt with a weaker model got stuck and was stopped."
+
+
+def summarize_attempt(
+    tool_calls: List[dict], interventions: List[dict], opening: str = STUCK_OPENING
+) -> str:
+    """A short note for the next agent: what was tried, and what failed.
 
     Built from the checkpoint's records, not by asking a model -- free, cannot
     fail, and the same run always produces the same summary.
     """
     if not tool_calls and not interventions:
-        return "A previous attempt with a weaker model got stuck before calling any tools."
+        return f"{opening} It had not called any tools."
 
     # Only edits that actually happened: a refused call (dispatched=False) or a
     # failed write left the file as it was, and claiming otherwise would send
-    # the stronger model looking for changes that are not there.
+    # the next agent looking for changes that are not there.
     edited = sorted(
         {
             str(call["arguments"].get("path", "?"))
@@ -110,7 +116,7 @@ def summarize_attempt(tool_calls: List[dict], interventions: List[dict]) -> str:
     reasons = sorted({entry.get("reason", "?") for entry in interventions})
 
     lines = [
-        "A previous attempt with a weaker model got stuck and was stopped.",
+        opening,
         f"- Tool calls made: {len(tool_calls)}",
     ]
     if edited:

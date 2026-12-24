@@ -38,7 +38,8 @@ from uuid import uuid4
 #: does not resume as one that never lost it.
 #: 6: `repairs` added, so a resumed run cannot be sent back more often than its
 #: limit allows.
-CHECKPOINT_VERSION = 6
+#: 7: `restarts` added, for the same reason.
+CHECKPOINT_VERSION = 7
 
 #: Status of a checkpoint taken mid-run. Every other value is an Agent.loop
 #: StopReason -- the two share one field so that "still going" and "ended, here
@@ -102,6 +103,9 @@ class Checkpoint:
     #: Times the agent said it was done and was sent back because a check failed
     #: (Recovery RepairStep dicts).
     repairs: List[dict] = field(default_factory=list)
+    #: Times the conversation was thrown away and the task started over with the
+    #: files kept (Recovery RestartStep dicts).
+    restarts: List[dict] = field(default_factory=list)
 
     patch_sha256: str = ""
     patch_meta: dict = field(default_factory=dict)
@@ -173,6 +177,7 @@ class Checkpoint:
             "escalations": self.escalations,
             "rollbacks": self.rollbacks,
             "repairs": self.repairs,
+            "restarts": self.restarts,
             "patch_sha256": self.patch_sha256,
             "patch_meta": self.patch_meta,
             "patch_error": self.patch_error,
@@ -205,6 +210,7 @@ class Checkpoint:
             escalations=data.get("escalations") or [],
             rollbacks=data.get("rollbacks") or [],
             repairs=data.get("repairs") or [],
+            restarts=data.get("restarts") or [],
             patch_sha256=str(data.get("patch_sha256", "")),
             patch_meta=data.get("patch_meta") or {},
             patch_error=str(data.get("patch_error", "")),
@@ -224,6 +230,8 @@ class Checkpoint:
             line += f"  {len(self.rollbacks)} rolled back"
         if self.repairs:
             line += f"  {len(self.repairs)} sent back"
+        if self.restarts:
+            line += f"  {len(self.restarts)} restarted"
         if self.escalations:
             line += f"  escalated to {self.model}"
         if self.patch_error:

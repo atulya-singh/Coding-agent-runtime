@@ -44,6 +44,7 @@ class CheckpointRecorder:
         escalations: Optional[List[dict]] = None,
         rollbacks: Optional[List[dict]] = None,
         repairs: Optional[List[dict]] = None,
+        restarts: Optional[List[dict]] = None,
     ):
         self.store = store
         self.sandbox = sandbox
@@ -56,6 +57,7 @@ class CheckpointRecorder:
         self.escalations = list(escalations or [])
         self.rollbacks = list(rollbacks or [])
         self.repairs = list(repairs or [])
+        self.restarts = list(restarts or [])
         #: Set when resuming, so the recovered run's first checkpoint points back
         #: at the killed run's last one and the lineage survives the crash.
         self.last_checkpoint_id = parent_checkpoint_id
@@ -83,6 +85,7 @@ class CheckpointRecorder:
             escalations=self.escalations,
             rollbacks=self.rollbacks,
             repairs=self.repairs,
+            restarts=self.restarts,
             patch_sha256=patch_sha,
             patch_meta=patch_meta,
             patch_error=patch_error,

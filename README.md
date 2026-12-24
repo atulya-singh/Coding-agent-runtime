@@ -258,6 +258,7 @@ Strategy B  retry with context    bad tool calls, loops, repeated failures
 Strategy C  rollback              the sandbox died mid-run
 Strategy D  escalate model        the agent is stuck and warnings did not help
 Strategy E  verifier-guided       the agent says it is done and the tests disagree
+Strategy F  restart               none of the above can help any more
 ```
 
 ### A: retrying what is worth retrying
@@ -413,6 +414,24 @@ at most twice per task (`repair.max_repairs`); after that its answer stands.
   `verification` is the last check's result.
 
 `--no-repair` is the control arm: the agent decides when it is finished.
+
+### F: starting over with the files kept
+
+The last resort. The conversation is thrown away and the same model starts again
+on the files as they were left. It happens at most once per task
+(`restart.max_restarts`), when a run:
+
+- is stuck and has no stronger model to hand over to,
+- had a reply cut off by `max_tokens`, so its conversation cannot be continued, or
+- still fails the public tests after every repair Strategy E allows.
+
+The new agent gets the task and a short summary of what happened, including the
+failing tests if that was the reason. Turns, tokens and cost keep counting, so a
+restart spends what is left of the limits and never adds to them. `restarts` on
+the run record has one entry each. `--no-restart` turns it off.
+
+To measure a model with no help beyond A to C, turn off all three:
+`--no-escalation --no-repair --no-restart`.
 
 ## Objective evaluation
 

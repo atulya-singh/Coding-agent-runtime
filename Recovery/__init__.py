@@ -1,11 +1,11 @@
-"""Phase 6: the recovery manager. Strategies A to E exist so far.
+"""Phase 6: the recovery manager. Strategies A to F.
 
 A leaf package on purpose. It imports nothing from Agent, Sandbox, Execution,
 Evaluation, State or Tasks, so every one of them can call into it without a
 cycle and without dragging the rest of the system into a unit test.
 
-plan.md Phase 6 lists six strategies. This package holds the policy for each one
-built so far, plus the failure taxonomy all six are written in:
+plan.md Phase 6 lists six strategies. This package holds the policy for each one,
+plus the failure taxonomy they are written in:
 
     A  retry                 retry.py    -- absorb what the agent could not have
                                             helped: timeouts, drops, rate limits
@@ -17,7 +17,9 @@ built so far, plus the failure taxonomy all six are written in:
                                             model (driven from Agent/run.py)
     E  verifier-guided       repair.py      -- show a finished agent the tests it
                                             broke (driven from Agent/run.py)
-    F  restart               not built
+    F  restart               restart.py     -- same files, new conversation, when
+                                            nothing else is left (driven from
+                                            Agent/run.py)
 
 The split between A and B is the useful one. A is invisible to the agent by
 design -- a rate limit is not something it can act on, and telling it would only
@@ -54,6 +56,14 @@ from .repair import (
     describe_failures,
     repair_note,
     validate_repair_policy,
+)
+from .restart import (
+    DEFAULT_MAX_RESTARTS,
+    FAILED_CHECKS,
+    RestartPolicy,
+    RestartStep,
+    restart_summary,
+    validate_restart_policy,
 )
 from .retry import (
     DEFAULT_BASE_DELAY,
@@ -103,6 +113,12 @@ __all__ = [
     "describe_failures",
     "repair_note",
     "DEFAULT_MAX_REPAIRS",
+    "RestartPolicy",
+    "RestartStep",
+    "validate_restart_policy",
+    "restart_summary",
+    "FAILED_CHECKS",
+    "DEFAULT_MAX_RESTARTS",
     "RetryPolicy",
     "RetryAttempt",
     "RetryLog",

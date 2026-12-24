@@ -53,12 +53,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-escalation",
         action="store_true",
-        help="leave a stuck run stuck instead of handing it to a stronger model",
+        help="keep a stuck run on its own model instead of handing it to a stronger one",
     )
     parser.add_argument(
         "--no-repair",
         action="store_true",
         help="take the agent's word that it is done instead of running the public tests",
+    )
+    parser.add_argument(
+        "--no-restart",
+        action="store_true",
+        help="end a run nothing else can save instead of starting over with its files kept",
     )
     parser.add_argument("--grade", action="store_true", help="grade each patch (a second container)")
     parser.add_argument("--dataset", default=str(DATASET_DIR))
@@ -107,6 +112,8 @@ def _load_agent_config(args) -> AgentConfig:
         config.escalation = replace(config.escalation, enabled=False)
     if args.no_repair or args.replay:
         config.repair = replace(config.repair, enabled=False)
+    if args.no_restart or args.replay:
+        config.restart = replace(config.restart, enabled=False)
     return config
 
 
@@ -141,6 +148,8 @@ def _describe(run: TaskRun) -> str:
     for step in run.repairs:
         what = f"{len(step['failures'])} failing test(s)" if step["failures"] else "failed"
         lines.append(f"  sent back at turn {step['at_turn']}: `{step['command']}` {what}")
+    for step in run.restarts:
+        lines.append(f"  restarted {step['model']} at turn {step['at_turn']} ({step['reason']}), files kept")
     if run.verification is not None:
         lines.append(
             "  checked   public tests pass"
@@ -218,6 +227,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"if stuck, escalates to {' -> '.join(above) if above else 'nothing'}")
     repairs = agent_config.repair.max_repairs if store and agent_config.repair.enabled else 0
     print(f"if its work fails the public tests, sent back up to {repairs} time(s)")
+    restarts = agent_config.restart.max_restarts if store and agent_config.restart.enabled else 0
+    print(f"if nothing else helps, starts over up to {restarts} time(s)")
     for task, _ in tasks:
         print(f"  would run {task.task_id} [{task.category.value}] in {task.resource_limit.to_sandbox_config().image}")
     if args.dry_run:

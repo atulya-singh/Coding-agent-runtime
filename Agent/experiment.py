@@ -136,6 +136,7 @@ def _spawn(task_id: str, state_root: Path, args) -> subprocess.Popen:
         # a single stretch on one model, so the killed half must be too.
         "--no-escalation",
         "--no-repair",
+        "--no-restart",
     ]
     if args.replay:
         argv.append("--replay")

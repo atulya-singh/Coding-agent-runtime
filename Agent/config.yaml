@@ -96,7 +96,7 @@ context:
 #
 # Weakest first. Every model here needs a `pricing` entry below, or a run that
 # escalates into it reports an unknown cost. enabled: false is the control arm:
-# a stuck run stays stuck and is recorded that way.
+# a stuck run stays on its own model (`restart` below may still start it over).
 escalation:
   enabled: true
   ladder:
@@ -113,6 +113,17 @@ escalation:
 repair:
   enabled: true
   max_repairs: 2
+
+# The last resort (Recovery Strategy F): keep the files, throw the conversation
+# away, and give the same model a fresh start with a short summary of what went
+# wrong. Used when a run is stuck and has no stronger model to go to, when a reply
+# was cut off by max_tokens, or when the work still fails after max_repairs. It
+# spends what is left of max_turns and the budgets, never more.
+#
+# enabled: false is the control arm: such a run ends there.
+restart:
+  enabled: true
+  max_restarts: 1
 
 # Token rates in dollars per million tokens. Rates are configuration, not code:
 # a stale number here would silently corrupt every cost figure the project

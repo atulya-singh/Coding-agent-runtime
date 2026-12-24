@@ -44,6 +44,7 @@ from .escalation import (
 )
 from .failures import FailureType, classify, retry_after_seconds
 from .repair import RepairPolicy, RepairStep, repair_note, validate_repair_policy
+from .restart import OPENINGS, RestartPolicy, restart_summary, validate_restart_policy
 from .retry import (
     MAX_RETRY_AFTER,
     MIN_JITTER,
@@ -890,6 +891,27 @@ def check_repair_policy(c: Checks) -> None:
     c.equal("and leaves the original alone", (noted[-1]["role"], len(spoke)), ("user", 2))
 
 
+def check_restart_policy(c: Checks) -> None:
+    c.equal("the default restart policy is valid", validate_restart_policy(RestartPolicy()), [])
+    c.check("a negative limit is not", bool(validate_restart_policy(RestartPolicy(max_restarts=-1))))
+    policy = RestartPolicy(enabled=False, max_restarts=7)
+    c.equal("the policy survives a round trip", RestartPolicy.from_dict(policy.to_dict()), policy)
+
+    edit = {"tool": "write_file", "arguments": {"path": "a.py"}, "success": True}
+    for reason, opening in OPENINGS.items():
+        summary = restart_summary(reason, [edit], [])
+        c.check(
+            f"{reason}: the new agent is told why and what was changed",
+            summary.startswith(opening) and "a.py" in summary,
+            summary,
+        )
+        # It is the same model; saying otherwise would invite it to distrust work
+        # for a reason that is not true.
+        c.check("  ...and not that a weaker model did it", "weaker" not in summary)
+    c.check("a failing check is passed on", "test_x" in restart_summary("failed_checks", [edit], [], "test_x"))
+    c.check("an attempt with no calls still has a summary", bool(restart_summary("agent_loop", [], [])))
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m Recovery.selftest")
     parser.add_argument(
@@ -916,6 +938,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     check_context_policy(c)
     check_escalation_policy(c)
     check_repair_policy(c)
+    check_restart_policy(c)
     check_agent_config(c)
 
     failures = c.failures

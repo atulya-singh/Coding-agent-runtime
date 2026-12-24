@@ -17,6 +17,7 @@ import yaml
 from Recovery.context import ContextPolicy, validate_context_policy
 from Recovery.escalation import EscalationPolicy, validate_escalation_policy
 from Recovery.repair import RepairPolicy, validate_repair_policy
+from Recovery.restart import RestartPolicy, validate_restart_policy
 from Recovery.retry import RetryPolicy, validate_policy
 
 from .pricing import ModelPricing
@@ -76,6 +77,9 @@ class AgentConfig:
     # is sent back (Recovery Strategy E). plan.md's Experiment 2 compares the
     # two, and `enabled: false` is the agent-decides arm.
     repair: RepairPolicy = field(default_factory=RepairPolicy)
+    # Whether a run nothing above could save is started over with its files
+    # kept (Recovery Strategy F).
+    restart: RestartPolicy = field(default_factory=RestartPolicy)
     # Token rates per model, keyed by model id. Not hardcoded in pricing.py: see
     # that module for why. A model missing here reports an unknown cost rather
     # than a zero one.
@@ -109,6 +113,7 @@ class AgentConfig:
             "context": self.context.to_dict(),
             "escalation": self.escalation.to_dict(),
             "repair": self.repair.to_dict(),
+            "restart": self.restart.to_dict(),
             "pricing": {name: rates.to_dict() for name, rates in self.pricing.items()},
         }
 
@@ -134,6 +139,7 @@ class AgentConfig:
             context=ContextPolicy.from_dict(data.get("context")),
             escalation=EscalationPolicy.from_dict(data.get("escalation")),
             repair=RepairPolicy.from_dict(data.get("repair")),
+            restart=RestartPolicy.from_dict(data.get("restart")),
             pricing={
                 name: ModelPricing.from_dict(rates)
                 for name, rates in (data.get("pricing") or {}).items()
@@ -186,6 +192,7 @@ def validate_config(config: AgentConfig) -> List[str]:
     errors += [f"context: {error}" for error in validate_context_policy(config.context)]
     errors += [f"escalation: {error}" for error in validate_escalation_policy(config.escalation)]
     errors += [f"repair: {error}" for error in validate_repair_policy(config.repair)]
+    errors += [f"restart: {error}" for error in validate_restart_policy(config.restart)]
     return errors
 
 

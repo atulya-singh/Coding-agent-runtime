@@ -31,6 +31,7 @@ from Execution.tools.base import ToolResult
 from Recovery.context import ContextPolicy
 from Recovery.escalation import EscalationPolicy
 from Recovery.repair import RepairPolicy
+from Recovery.restart import RestartPolicy
 from Recovery.retry import RetryAttempt, RetryLog
 from State.checkpoint import Checkpoint
 from State.recorder import CheckpointRecorder
@@ -746,6 +747,9 @@ def ladder_config(**overrides) -> AgentConfig:
     settings = {
         "model": "weak",
         "escalation": EscalationPolicy(ladder=list(LADDER)),
+        # Off, so that a run with nowhere left to climb ends there. The restart
+        # checks turn it back on.
+        "restart": RestartPolicy(enabled=False),
         "pricing": {
             "weak": ModelPricing(1.0, 1.0),
             "middle": ModelPricing(10.0, 10.0),
@@ -799,6 +803,7 @@ class LoopRunTask:
                     interventions=snapshot.interventions,
                     escalations=resume_from.escalations if resume_from else [],
                     repairs=resume_from.repairs if resume_from else [],
+                    restarts=resume_from.restarts if resume_from else [],
                     patch_text="the files so far",
                 )
             )
@@ -818,6 +823,7 @@ class LoopRunTask:
             model=agent_config.model,
             agent=agent,
             repairs=list(resume_from.repairs) if resume_from else [],
+            restarts=list(resume_from.restarts) if resume_from else [],
             verification=verification,
             resumed_from=resume_from.checkpoint_id if resume_from else "",
             escalations=list(resume_from.escalations) if resume_from else [],
@@ -1123,6 +1129,131 @@ def check_repair_survives_a_crash(c: Checks) -> None:
         {"weak": [finish_turn()] * 9}, resume_from=saved, store=store, verdicts=[broken_tests()] * 9
     )
     c.equal("the resumed run gets only the repairs that were left", (len(runner.configs), len(run.repairs)), (2, 2))
+
+
+def cut_off_turn() -> ModelResponse:
+    return replace(write_turn("a.py", "half a fi"), stop_reason="max_tokens")
+
+
+def restart_config(**overrides) -> AgentConfig:
+    """At the top of the ladder, so a stuck run has nowhere to go but here."""
+    return ladder_config(**{"model": "strong", "restart": RestartPolicy(), **overrides})
+
+
+def check_restart_starts_over(c: Checks) -> None:
+    run, runner, store = escalate({"strong": stuck_script() + [finish_turn()]}, restart_config())
+    c.equal("a stuck agent with nowhere to climb starts over and finishes", run.agent.stop_reason, StopReason.FINISHED)
+    c.equal("on the same model", [cfg.model for cfg in runner.configs], ["strong", "strong"])
+
+    seen = runner.clients[0].seen_messages[5]
+    text = " ".join(block["text"] for block in seen[0]["content"])
+    c.equal("in a new conversation", len(seen), 1)
+    c.check("with the task and what went wrong", sample_task().description in text and "failing 5" in text, text)
+
+    step = run.restarts[0]
+    c.equal(
+        "the restart is on the record",
+        (len(run.restarts), step["reason"], step["model"], step["at_turn"]),
+        (1, "agent_loop", "strong", 5),
+    )
+    c.equal("and on the grade", run.agent_record()["restarts"], run.restarts)
+    saved = store.latest(run.task_id)
+    c.equal("and the checkpoint, with the files", (saved.restarts, saved.patch_text), (run.restarts, "the files so far"))
+    c.equal("turns keep counting", run.agent.turns, 6)
+    c.equal("so do tokens", total_tokens(run.usage), 900)
+    c.check("and cost", abs(run.cost_usd - 900 * 100.0 / 1_000_000) < 1e-12, str(run.cost_usd))
+
+    run, runner, _ = escalate({"strong": [cut_off_turn(), finish_turn()]}, restart_config())
+    c.equal(
+        "a cut-off reply starts over too",
+        (run.agent.stop_reason, [step["reason"] for step in run.restarts]),
+        (StopReason.FINISHED, ["max_output_tokens"]),
+    )
+    c.equal("without the half-written call", len(runner.clients[0].seen_messages[1]), 1)
+
+
+def check_restart_comes_last(c: Checks) -> None:
+    run, runner, _ = escalate(
+        {model: stuck_script() for model in LADDER}, restart_config(model="weak")
+    )
+    c.equal(
+        "a stuck run climbs the whole ladder before it starts over",
+        [cfg.model for cfg in runner.configs],
+        ["weak", "middle", "strong", "strong"],
+    )
+    c.equal("and every model's tokens are counted once", total_tokens(run.usage), 20 * 150)
+
+    run, runner, _ = escalate(
+        {"strong": [finish_turn()] * 4}, restart_config(), verdicts=[broken_tests()] * 3
+    )
+    c.equal("failing work is repaired twice before it starts over", (len(run.repairs), len(run.restarts)), (2, 1))
+    c.equal("for that reason", run.restarts[0]["reason"], "failed_checks")
+    c.check("and the last check passes", run.verification.passed)
+    seen = runner.clients[0].seen_messages[3]
+    c.check(
+        "the new agent is told which test still fails",
+        len(seen) == 1 and "tests/test_a.py::test_it" in seen[0]["content"][-1]["text"],
+        str(seen),
+    )
+
+
+def check_restart_limits(c: Checks) -> None:
+    def stretches(script=None, verdicts=(), **overrides):
+        run, runner, _ = escalate(
+            {"strong": script or stuck_script() * 4}, restart_config(**overrides), verdicts=verdicts
+        )
+        return run.agent.stop_reason, len(runner.configs)
+
+    stuck = StopReason.AGENT_LOOP
+    c.equal("it happens once, then the run is reported as stuck", stretches(), (stuck, 2))
+    c.equal("the limit is configurable", stretches(restart=RestartPolicy(max_restarts=3)), (stuck, 4))
+    c.equal("disabled: the run ends there", stretches(restart=RestartPolicy(enabled=False)), (stuck, 1))
+    c.equal("no turns left: it ends there", stretches(max_turns=5), (stuck, 1))
+    c.equal("no tokens left: it ends there", stretches(max_total_tokens=750), (stuck, 1))
+    c.equal("the turn limit still covers the whole attempt", stretches(max_turns=7), (StopReason.MAX_TURNS, 2))
+    c.equal("good work is not started over", stretches([finish_turn()]), (StopReason.FINISHED, 1))
+    c.equal("an API failure is not a reason to", stretches([ModelError("503")]), (StopReason.MODEL_ERROR, 1))
+    c.equal(
+        "nor is a broken setup: a new container could not be built",
+        stretches([finish_turn()], [Verification(False, "setup", "pip install -e .", "boom")]),
+        (StopReason.FINISHED, 1),
+    )
+    c.equal(
+        "with checking off, finished work is never questioned",
+        stretches([finish_turn()], [broken_tests()], repair=RepairPolicy(enabled=False)),
+        (StopReason.FINISHED, 1),
+    )
+    c.check(
+        "a bad limit is a config error",
+        any("max_restarts" in e for e in validate_config(restart_config(restart=RestartPolicy(max_restarts=-1)))),
+    )
+
+
+def check_restart_survives_a_crash(c: Checks) -> None:
+    """Killed after the decision, before the new agent's first turn."""
+    store = CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-")))
+    runner = LoopRunTask()
+
+    def die_on_the_second(*args, **kwargs):
+        if runner.configs:
+            raise KeyboardInterrupt
+        return runner(*args, **kwargs)
+
+    try:
+        run_task_with_recovery(
+            sample_task(), Path("."), client=ScriptedClient(stuck_script(), restart_config()),
+            agent_config=restart_config(), store=store, run_fn=die_on_the_second,
+        )
+        c.check("the kill happened", False)
+    except KeyboardInterrupt:
+        pass
+
+    saved = store.latest(sample_task().task_id)
+    c.equal("the restart is on disk and can be resumed", (len(saved.restarts), saved.resumable), (1, ""))
+    run, runner, _ = escalate(
+        {"strong": stuck_script() * 3}, restart_config(), resume_from=saved, store=store
+    )
+    c.equal("a resumed run does not get a second one", (len(runner.configs), len(run.restarts)), (1, 1))
 
 
 class CommandSandbox:
@@ -1594,6 +1725,10 @@ def run_offline(c: Checks) -> None:
     check_repair_limits(c)
     check_repair_survives_a_crash(c)
     check_verification(c)
+    check_restart_starts_over(c)
+    check_restart_comes_last(c)
+    check_restart_limits(c)
+    check_restart_survives_a_crash(c)
     check_haiku_request(c)
     check_stop_reason_attribution(c)
     check_agent_record(c)
@@ -1780,6 +1915,42 @@ def run_live_repair(c: Checks, dataset_dir: Path, repo_cache: Path) -> None:
     c.equal("it grades as solved", run.evaluation.outcome, Outcome.SOLVED)
 
 
+def run_live_restart(c: Checks, dataset_dir: Path, repo_cache: Path) -> None:
+    """A stuck agent starts over in a second real container, on its own files."""
+    task_dir = discover_task_dirs(dataset_dir)[5]
+    task = load_task(task_dir)
+    repo = ensure_repo(
+        task.repository, repo_cache, [task.commit, task.reference_commit], quiet=True
+    )
+    bad_edit = {"path": task.reference_paths[0], "old_string": "no such text", "new_string": "x"}
+    script = [tool_turn("write_file", {"path": "NOTES.txt", "content": "from before\n"}, "tu_w")]
+    # Exactly as many as it takes to be stopped: both halves share one script.
+    script += [tool_turn("edit_file", bad_edit, f"tu_{i}") for i in range(5)]
+    run = run_task_with_recovery(
+        task,
+        task_dir,
+        client=ScriptedClient(script + replay_fix(task, repo)),
+        repo=repo,
+        config=RunConfig(repo_cache=repo_cache, grade=True, quiet=True),
+        store=CheckpointStore(Path(tempfile.mkdtemp(prefix="agent-selftest-"))),
+    )
+    if not c.check("both containers came up", not run.infrastructure_error, run.infrastructure_error):
+        return
+    c.equal(
+        "the stuck agent started over",
+        [(step["reason"], step["at_turn"]) for step in run.restarts],
+        [("agent_loop", 6)],
+    )
+    c.equal("and finished", run.agent.stop_reason, StopReason.FINISHED)
+    c.check("its work passes the check", run.verification is not None and run.verification.passed)
+    c.equal(
+        "the final diff holds the work from both halves",
+        run.patch.files,
+        sorted(["NOTES.txt", *task.reference_paths]),
+    )
+    c.equal("it grades as solved", run.evaluation.outcome, Outcome.SOLVED)
+
+
 # ---- entry point -----------------------------------------------------------
 
 
@@ -1809,6 +1980,8 @@ def main(argv=None) -> int:
         run_live_rollback(c, Path(args.dataset), Path(args.repo_cache))
         print("\n=== repair: a finished agent is sent back with the test it broke")
         run_live_repair(c, Path(args.dataset), Path(args.repo_cache))
+        print("\n=== restart: a stuck agent starts over on its own files")
+        run_live_restart(c, Path(args.dataset), Path(args.repo_cache))
 
     total = len(c.results)
     failed = len(c.failures)
