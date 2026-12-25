@@ -13,10 +13,10 @@ effort: high
 # One turn is one model reply and the tool calls it asks for.
 max_turns: 40
 
-# Budgets for the whole run; null means no limit. max_cost_usd needs the model to
+# Budgets for each task; null means no limit. max_cost_usd needs the model to
 # have a `pricing` entry below.
 max_total_tokens: null
-max_cost_usd: null
+max_cost_usd: 1.00
 
 # Seconds.
 request_timeout: 120.0
