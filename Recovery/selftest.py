@@ -1,20 +1,8 @@
-"""Prove the retry policy before it is trusted with a real run.
+"""Prove the recovery policies before they are trusted with a real run.
 
     python -m Recovery.selftest
 
-No Docker, no network, no API key -- and no waiting, because `retry_call` takes
-its `sleep` as an argument and every check here passes a counter instead. That
-is deliberate: the interesting cases are the slow ones (five retries, 31
-seconds of backoff, a server-sent Retry-After), and a suite that had to live
-through them in real time would not be run often enough to be worth having.
-
-`--offline` is accepted and ignored, so this matches how the other packages are
-invoked; there is no online half to skip.
-
-The one import outside this package is the shared `Checks` helper. Recovery is
-a leaf at runtime -- nothing in the package proper imports Agent, State,
-Evaluation or Sandbox -- and the checks below deliberately reach into Agent to
-confirm the wiring at the call site actually took.
+No Docker, network, API key or real waiting. `--offline` is accepted and ignored.
 """
 from __future__ import annotations
 
@@ -56,9 +44,8 @@ from .retry import (
 )
 from .rollback import with_note
 
-#: Exception names the table claims come from the anthropic SDK. Checked against
-#: the installed SDK below, because a renamed exception class would silently
-#: stop being retried and nothing else would notice.
+#: Exception names the table expects from the SDK, checked against the installed
+#: one so a rename is noticed.
 SDK_EXCEPTIONS = [
     "APITimeoutError",
     "APIConnectionError",
@@ -122,9 +109,7 @@ class FakeResponse:
         self.headers = Headers(headers)
 
 
-# Named to match the SDK's classes, since classification is by name. Real
-# instances of the SDK's own exceptions need an httpx request to construct;
-# the name check further down is what ties these stand-ins to the real ones.
+# Named like the SDK's classes, since classification is by name.
 class APITimeoutError(Exception):
     pass
 
@@ -273,10 +258,7 @@ def check_classification(c: Checks) -> None:
     c.check("and it serialises", isinstance(failure.to_dict()["retryable"], bool))
 
     print("\n--- sandbox failures are recorded, not retried here")
-    # The decision this encodes: Sandbox._run destroys the container when a
-    # command times out, so there is nothing left to call again. Recovering
-    # from one means rebuilding from a checkpoint, which is a run-level
-    # operation and not part of this slice.
+    # The timeout destroyed the container, so there is nothing left to retry.
     tool = classify(ToolTimeoutError("pytest timed out after 600s"))
     c.equal("a real ToolTimeoutError is named as one", tool.type, FailureType.TOOL_TIMEOUT)
     c.check("  ...and is not retried in place", not tool.retryable)
@@ -921,9 +903,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.parse_args(argv)
 
-    # Every retry below is deliberate, so the warnings they emit are noise here
-    # -- and being unbuffered on stderr, they would otherwise all land above the
-    # first check rather than beside the one that caused them.
+    # Every retry below is deliberate, so silence the warnings.
     logging.getLogger("recovery").setLevel(logging.CRITICAL)
 
     c = Checks()

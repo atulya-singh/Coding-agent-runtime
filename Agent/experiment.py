@@ -3,28 +3,8 @@
     python -m Agent.experiment requests-001-netrc-empty-default --replay
     python -m Agent.experiment requests-001-netrc-empty-default --fractions 0.25,0.75
 
-The question plan.md Phase 5 asks is whether checkpoint/resume actually preserves
-an agent's progress, and the only convincing way to answer it is to destroy a run
-rather than ask it to stop. So each trial launches `python -m Agent` as a child
-process, watches the checkpoints appear, and SIGKILLs the whole process group at
-the chosen fraction of max_turns -- no cleanup, no final write, nothing the loop
-could have done to prepare. Whatever is on disk at that instant is all there is.
-
-The recovered run is then graded by exactly the Phase 4 pipeline that grades an
-uninterrupted one, and the result carries `killed_at_fraction` and `resumed_from`
-so a reader can tell a recovered grade from an ordinary one.
-
-Two things make this a fair test rather than a demonstration:
-
-  * The container from the killed run is force-removed before resuming, so the
-    recovered run cannot accidentally inherit a filesystem that should be gone.
-    Correctness never depends on this working -- resume always builds a new
-    container -- but if it silently did, the experiment would prove nothing.
-  * max_turns is cumulative across the kill, so a resumed run gets the remainder
-    of the original budget and not a fresh one.
-
-`--replay` runs the whole sweep against the oracle agent for no cost, which is
-how the machinery is checked before a real model is pointed at it.
+Each trial SIGKILLs a child run at a fraction of max_turns, removes its container,
+resumes from the last checkpoint and grades the result. `--replay` costs nothing.
 """
 from __future__ import annotations
 
@@ -118,12 +98,9 @@ class Sweep:
 
 
 def _spawn(task_id: str, state_root: Path, args) -> subprocess.Popen:
-    """Start a real run as a child process, in its own process group.
+    """Start a run in its own process group, so the kill takes its docker clients too.
 
-    Its own group so the kill takes the `docker` client processes with it. The
-    container itself survives -- SIGKILL does not reach into the daemon -- which
-    is exactly the orphan a crashed run leaves behind, and exactly what the
-    cleanup step then has to deal with.
+    The container survives the kill; the cleanup step removes it.
     """
     argv = [
         sys.executable, "-m", "Agent", task_id,
@@ -230,9 +207,7 @@ def run_trial(fraction: float, task, task_dir: Path, repo: Path, agent_config: A
         return trial
     trial.resumed_from = checkpoint.checkpoint_id
 
-    # The oracle agent's script is positional -- its Nth entry is its Nth turn --
-    # so a run resuming at turn N carries on from entry N. A real model needs no
-    # such bookkeeping: it is handed the conversation and works out where it got to.
+    # The oracle's script is indexed by turn, so a resumed run starts at entry N.
     client = None
     if args.replay:
         client = ScriptedClient(replay_fix(task, repo)[checkpoint.step :], agent_config)

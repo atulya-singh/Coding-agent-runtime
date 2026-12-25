@@ -2,17 +2,7 @@
 
     agent finishes --> harness runs the public tests --> fail --> agent repairs --> ...
 
-Triggered only by an agent that chose to stop. One that was stopped (out of
-turns, stuck, dead container) never claimed the work was finished, so there is
-no claim to check.
-
-Only checks the agent was entitled to run itself are used: the task's setup, its
-build and its public tests. Hidden and regression tests are the grade. Feeding
-their failures back would let the agent work towards the grade instead of the
-task, and every number downstream would stop meaning anything.
-
-Agent/verify.py runs the checks and Agent/run.py does the sending back; this
-module holds the policy, the record, and what the agent is told.
+Hidden and regression tests are never used: that would leak the grade.
 """
 from __future__ import annotations
 

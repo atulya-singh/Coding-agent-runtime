@@ -1,24 +1,10 @@
-"""Prove the evaluation pipeline itself is correct, before trusting a verdict from it.
-
-A grader is only as good as its calibration, so this checks it from both ends
-against inputs whose correct grade is already known:
-
-  the reference patch -- the real upstream fix -- must grade SOLVED on every task
-  the empty patch     -- an agent that did nothing -- must grade unsolved on every
-                         task, with no partial credit
-
-If the first fails, the pipeline (or the task) is broken and no agent could ever
-pass. If the second fails, the pipeline hands out marks for nothing, and every
-number it produces is inflated. Both run through exactly the code path that
-grades a real agent -- same containers, same stages, same thresholds.
-
-The offline half needs no Docker and takes under a second: it pins down patch
-construction, pytest-output parsing, the static checks, the outcome rules and the
-metric arithmetic, which is where a silent error would be hardest to notice.
+"""Prove the evaluation pipeline is correct before trusting its verdicts.
 
     python -m Evaluation.selftest              # offline checks, then all tasks
     python -m Evaluation.selftest --offline    # no Docker, no network
     python -m Evaluation.selftest requests-006-lookupdict-attribute-tests
+
+On every task the reference patch must grade solved and the empty patch must not.
 """
 from __future__ import annotations
 
@@ -80,9 +66,7 @@ class Checks:
 # ---- offline: the parts that must be right before any container runs -------
 
 
-#: Real pytest 8.3.3 output, shortened. The awkward parts are deliberate: a
-#: parameter holding both separators, a failure line printed by a test, two
-#: tests with one name, and a file that never imported.
+#: Real pytest 8.3.3 output, shortened, keeping the parts that are hard to parse.
 PYTEST_FAILURES = """\
 =================================== FAILURES ===================================
 __________________________ TestB.test_c[a::b - c] ___________________________
@@ -526,14 +510,7 @@ def run_offline(c: Checks) -> None:
 
 
 def check_collect_from_sandbox(c: Checks, task, task_dir: Path, repo: Path, config) -> None:
-    """The whole loop, once: work in a container, collect the patch, grade it elsewhere.
-
-    Every other end-to-end check starts from a patch built host-side, which
-    leaves `collect_patch` -- the one piece an agent run will actually depend on
-    -- unexercised. Here the change is made the way an agent makes it, through
-    SandboxToolset inside the sandbox, and the diff is lifted out of the live
-    container.
-    """
+    """The whole loop, once: work in a container, collect the patch, grade it elsewhere."""
     from Sandbox import Sandbox
     from Execution.sandbox_tools import SandboxToolset
 

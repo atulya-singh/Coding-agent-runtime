@@ -1,15 +1,7 @@
 """Turn pytest's terminal output into counts.
 
-A stage that only records "the command exited non-zero" cannot answer two of the
-Phase 4 metrics: Hidden Test Pass Rate needs `passed / total`, and Partial Success
-needs to know that 9 of 10 requirements were met rather than 0 of 10.
-
-Counts are read from pytest's own summary line rather than by rewriting the task's
-command to add `--junitxml`. A task's test command is an arbitrary shell string --
-it may be a pipeline, a wrapper script, or a runner other than pytest -- and
-splicing a flag into it would silently corrupt those. Parsing is best-effort by
-design: `parse` returns None when it cannot find a summary, and every caller falls
-back to the exit code, which is always authoritative for pass/fail.
+Best-effort: `parse` returns None if there is no summary, and callers then use the
+exit code. Commands are not rewritten, since they may not be plain pytest calls.
 """
 from __future__ import annotations
 
@@ -17,18 +9,15 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-#: "... in 1.23s" / "... in 0.5 seconds" -- pytest always ends its summary with a
-#: duration, which is what distinguishes the real summary line from a traceback
-#: line that happens to mention "passed".
+#: The duration that ends pytest's summary line, which tells it from other
+#: lines that mention "passed".
 _DURATION = re.compile(r"\bin\s+[\d.]+\s*(?:s|seconds?)\b")
 
 _COUNT = re.compile(
     r"(\d+)\s+(passed|failed|xfailed|xpassed|skipped|deselected|errors?|warnings?)\b"
 )
 
-#: pytest prints this instead of counts when collection matched nothing. Worth
-#: distinguishing from "0 tests, all passed": a hidden-test command that matches
-#: no tests is a broken task, not a solved one.
+#: Printed when no test matched: a broken task, not a solved one.
 _NO_TESTS = re.compile(r"\bno tests ran\b", re.IGNORECASE)
 
 
@@ -45,12 +34,7 @@ class TestCounts:
 
     @property
     def graded(self) -> int:
-        """Tests that actually returned a verdict.
-
-        Skipped, deselected and xfailed tests are excluded: none of them is
-        evidence for or against the agent's change, and counting them would let a
-        patch raise its pass rate by making tests skip.
-        """
+        """Tests that returned a verdict. Skipped, deselected and xfailed do not count."""
         return self.passed + self.failed + self.errors
 
     @property
@@ -97,11 +81,7 @@ _FIELD_FOR_WORD = {
 
 
 def parse(output: str) -> Optional[TestCounts]:
-    """Read the last pytest summary line in `output`, or None if there isn't one.
-
-    Scans backwards so that the final summary wins even when the output contains
-    several runs (a task whose test command invokes pytest more than once).
-    """
+    """Read the last pytest summary line in `output`, or None if there isn't one."""
     if not output:
         return None
 
@@ -161,12 +141,9 @@ class TestFailure:
 
 
 def parse_failures(output: str) -> List[TestFailure]:
-    """The failures pytest named, in the order it listed them.
+    """The failures pytest named, in order. Empty means "could not tell".
 
-    The short summary says which tests failed but cuts each reason to the width
-    of a terminal, so the full message is taken from that test's own section
-    when there is one. Best-effort like `parse`: empty means "could not tell",
-    never "nothing failed".
+    Full messages come from each test's own section; the summary cuts them short.
     """
     lines = (output or "").splitlines()
     starts = [i for i, line in enumerate(lines) if _SUMMARY_HEADER.match(line)]

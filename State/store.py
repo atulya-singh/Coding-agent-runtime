@@ -1,22 +1,11 @@
 """Checkpoints on disk: one directory per task, one file pair per checkpoint.
 
-Plain files, not a database, for the same reason every other persistence
-mechanism here is plain files (`Tasks.harness`'s repo cache, `Evaluation`'s
-artifacts directory): the records are read far more often by a person tailing a
-directory than by code, and a run that crashes mid-write must leave something
-inspectable rather than a locked page.
-
     <root>/<task_id>/checkpoints/000000-2f1a9c.json
                                  000000-2f1a9c.patch
-                                 000001-8bd004.json   ...
                     /latest.json
 
-The write order inside `save` is the only subtle part, and it is load-bearing:
-the sidecar patch first, then the record, then `latest.json`. A crash at any
-point leaves `latest` pointing at a checkpoint that is complete on disk, because
-`latest` is only ever updated after everything it names has landed. Each
-individual file is written to a `.tmp` and renamed, so no reader ever sees a
-half-written one -- `os.replace` is atomic on every platform this runs on.
+Written in the order patch, record, `latest.json`, each through an atomic rename, so
+a crash never leaves `latest` pointing at an incomplete checkpoint.
 """
 from __future__ import annotations
 
@@ -140,12 +129,7 @@ class CheckpointStore:
         return self._read(record_path)
 
     def history(self, task_id: str) -> List[Checkpoint]:
-        """The chain ending at `latest`, oldest first.
-
-        Not the same as `list_checkpoints`: running a task twice into one root
-        leaves two interleaved chains in the directory, and only the parent links
-        say which checkpoints belong to the run that is actually current.
-        """
+        """The chain ending at `latest`, oldest first. Leaves out earlier runs of the task."""
         tip = self.latest(task_id)
         if tip is None:
             return []
@@ -163,10 +147,7 @@ class CheckpointStore:
     def latest_resumable(self, task_id: str) -> Optional[Checkpoint]:
         """The newest checkpoint in the current run that can be continued.
 
-        Not always `latest`: a run whose container died ends on a checkpoint
-        that has the conversation but not the files, and that one refuses to be
-        resumed. Walks the parent chain, so an earlier run of the same task is
-        never picked up by mistake.
+        Not always `latest`: if the container died, that one has no files.
         """
         for checkpoint in reversed(self.history(task_id)):
             if not checkpoint.resumable:

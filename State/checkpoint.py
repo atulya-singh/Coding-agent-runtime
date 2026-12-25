@@ -1,20 +1,7 @@
 """What a run looks like written down: enough to rebuild it somewhere else.
 
-The sandbox is ephemeral by design (Principle 2) -- there is no `docker commit`,
-no pause, no volume anywhere in `Sandbox/`, and adding one would weaken the
-isolation boundary this whole project rests on. So a checkpoint cannot be an
-image. It has to be the two things that actually constitute a run in progress:
-
-    the conversation   the exact message list, verbatim and replayable
-    the work so far    the accumulated diff against the base commit
-
-Given those, resuming is rebuilding: fresh container from the base commit, the
-diff applied on top, setup re-run (already deterministic -- every grading pass
-does it from scratch today), conversation rehydrated, loop continued. Nothing is
-recovered from the dead container, so nothing depends on it having survived.
-
-Pure data. No import of Agent, Sandbox or Evaluation, so this module can be read
-back by anything -- including a future tool that never runs an agent at all.
+A checkpoint is the conversation plus the diff against the base commit. Nothing is
+recovered from the old container.
 """
 from __future__ import annotations
 
@@ -23,33 +10,15 @@ from datetime import datetime, timezone
 from typing import List, Optional
 from uuid import uuid4
 
-#: Bumped when the meaning of a field changes, mirroring EVALUATOR_VERSION in
-#: Evaluation/result.py. A stored checkpoint from a different version is refused
-#: rather than resumed under rules it was not written under.
-#:
-#: 2: `retries` added. A v1 record would read back as "no retries", which is a
-#: claim about the environment it never actually made -- and resuming from one
-#: would silently reset a count the recovered run then continues from zero.
-#: 3: `interventions` added, for the same reason on the other side of the
-#: split -- what the harness had to tell the agent about its own behaviour.
-#: 4: `escalations` added. Without it a run killed after a handoff would resume
-#: on the wrong model and forget what the earlier models had spent.
-#: 5: `rollbacks` added, so a run that lost its container and was then killed
-#: does not resume as one that never lost it.
-#: 6: `repairs` added, so a resumed run cannot be sent back more often than its
-#: limit allows.
-#: 7: `restarts` added, for the same reason.
+#: Bumped whenever the fields change. Checkpoints from other versions are refused.
+#: 2 retries, 3 interventions, 4 escalations, 5 rollbacks, 6 repairs, 7 restarts.
 CHECKPOINT_VERSION = 7
 
-#: Status of a checkpoint taken mid-run. Every other value is an Agent.loop
-#: StopReason -- the two share one field so that "still going" and "ended, here
-#: is why" are answered in the same place rather than by two flags that can
-#: disagree.
+#: Status of a checkpoint taken mid-run. Every other value is a StopReason.
 IN_PROGRESS = "in_progress"
 
-#: Stop reasons after which there is nothing to continue: the agent said it was
-#: done. Kept as strings so this module stays free of the Agent package; the
-#: selftest asserts the two never drift apart.
+#: Stop reasons where the agent said it was done, so there is nothing to continue.
+#: Strings, to avoid importing Agent; the selftest checks they match.
 AGENT_DECIDED = ("finished", "finished_implicit")
 
 
@@ -67,9 +36,7 @@ class Checkpoint:
     step: int = 0
     status: str = IN_PROGRESS
     checkpoint_id: str = field(default_factory=new_checkpoint_id)
-    #: The checkpoint this one continues from, so a resumed run can be walked
-    #: back to the run it recovered -- which is the whole claim the kill/resume
-    #: experiment makes, and it must be checkable from the record alone.
+    #: The checkpoint this one continues from.
     parent_checkpoint_id: str = ""
     created_at: str = field(default_factory=utc_now)
 
@@ -87,16 +54,14 @@ class Checkpoint:
     cost_usd: Optional[float] = None
     summary: str = ""
     error: str = ""
-    #: Transient failures the harness absorbed before this point (Recovery
-    #: RetryAttempt dicts). Carried across a resume so the recovered run's
-    #: record covers the whole attempt, not just the part after the crash.
+    #: Transient failures absorbed so far, including before a resume
+    #: (Recovery RetryAttempt dicts).
     retries: List[dict] = field(default_factory=list)
     #: What the harness told the agent about its own behaviour (Recovery
     #: Guidance dicts): rejected tool calls, loops, repeated failures.
     interventions: List[dict] = field(default_factory=list)
-    #: Handoffs to a stronger model before this point (Recovery EscalationStep
-    #: dicts). `usage` and `cost_usd` above cover only the current model's
-    #: stretch; each earlier stretch is here, priced at its own model's rates.
+    #: Handoffs to a stronger model so far (Recovery EscalationStep dicts).
+    #: `usage` and `cost_usd` above cover only the current model.
     escalations: List[dict] = field(default_factory=list)
     #: Times the container was lost and rebuilt (Recovery RollbackStep dicts).
     rollbacks: List[dict] = field(default_factory=list)
@@ -109,16 +74,13 @@ class Checkpoint:
 
     patch_sha256: str = ""
     patch_meta: dict = field(default_factory=dict)
-    #: Why the diff could not be taken, when it could not. A checkpoint with this
-    #: set records what the agent said but not what it wrote, so resuming from it
-    #: would silently discard work -- `resumable` refuses it for that reason.
+    #: Why the diff could not be taken, if it could not. Such a checkpoint is not
+    #: resumable, since resuming would silently lose work.
     patch_error: str = ""
 
     checkpoint_version: int = CHECKPOINT_VERSION
 
-    #: The diff itself. Stored beside the JSON as a `.patch` sidecar rather than
-    #: inline, so the records stay small enough to grep and diff by eye; the
-    #: store reads it back into this field.
+    #: The diff itself, stored beside the JSON as a `.patch` file.
     patch_text: str = ""
 
     @property
@@ -135,12 +97,7 @@ class Checkpoint:
         return ""
 
     def resume_state(self) -> dict:
-        """What AgentLoop needs to pick up where this left off.
-
-        A plain dict, matching `AgentLoop(resume_from=...)`: the loop must not
-        learn the checkpoint format, and this module must not learn the loop's
-        types. The seam is five well-known keys and nothing else.
-        """
+        """What AgentLoop needs to pick up where this left off, as a plain dict."""
         return {
             "messages": self.messages,
             "tool_calls": self.tool_calls,

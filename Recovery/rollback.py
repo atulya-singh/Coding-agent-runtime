@@ -1,12 +1,7 @@
 """Strategy C: when the sandbox dies mid-run, go back to the last good checkpoint.
 
-A command that times out costs the whole container, and with it the turn that
-was running. Everything up to the turn before is on disk, so that is where the
-run picks up, in a new container. Agent/run.py does the rebuilding; this module
-holds what goes on the record and what the agent is told.
-
-The agent has to be told. Its conversation is rewound to before the command that
-killed the container, so left alone it would very likely run it again.
+The agent is told, because its rewound conversation would otherwise lead it to run
+the fatal command again.
 """
 from __future__ import annotations
 
@@ -51,8 +46,7 @@ class RollbackStep:
 def fatal_call(tool_calls: List[dict], turn: int) -> Tuple[str, str]:
     """The tool and error that killed the container during `turn`.
 
-    The timeout itself if there is one: calls after it in the same turn also
-    fail, but only because the container was already gone.
+    Prefers the timeout itself: later calls failed only because of it.
     """
     failed = [call for call in tool_calls if call.get("turn") == turn and call.get("error")]
     timed_out = [call for call in failed if "timed out" in call["error"]]
@@ -76,12 +70,9 @@ def rollback_note(step: RollbackStep) -> str:
 
 
 def with_note(messages: List[dict], note: str) -> List[dict]:
-    """`messages` with the note added to the final user message.
+    """A copy of `messages` with the note added to the final user message.
 
-    Added to it rather than sent after it: that message holds the tool results
-    the API requires straight after the calls they answer. An agent that stopped
-    without calling a tool left no such message, so the note becomes one. The
-    original list is not modified.
+    If the agent spoke last, the note becomes a new user message.
     """
     if messages[-1]["role"] != "user":
         return [*messages, {"role": "user", "content": [{"type": "text", "text": note}]}]

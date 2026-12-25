@@ -1,55 +1,28 @@
-# Default agent configuration. Loaded by Agent.config.load_config; see
-# Agent/config.py for the authoritative field types and defaults.
-#
-# This describes how the loop talks to a model -- not what it's solving (that's
-# Tasks/dataset/<task_id>/task.yaml) -- so the same config can run any task.
-
+# Default agent configuration. See Agent/config.py for the field types.
 model: claude-opus-5
 
-# Per-request output cap passed to the Messages API. A turn cut off here is
-# discarded rather than continued (its last tool call may be truncated), so
-# leave room: this agent writes whole files in a single content block.
+# Output cap per request. A turn cut off here is thrown away, so leave room.
 max_tokens: 16000
 
-# Adaptive thinking is the only on-mode on the current models -- the older
-# `budget_tokens` form is rejected by them. Set to `off` to omit it.
+# `adaptive` or `off`.
 thinking: adaptive
 
-# How much reasoning the model spends per turn: low | medium | high | xhigh | max.
-# `high` is the API default. `xhigh` is the recommended setting for coding and
-# agentic work and is worth trying on the harder task categories; it costs more
-# tokens per turn. Haiku 4.5 rejects this field and adaptive thinking, so the
-# client leaves both out for that model.
+# low | medium | high | xhigh | max. Left out for Haiku 4.5, which rejects it.
 effort: high
 
-# Hard stop on loop iterations (one iteration = one round of tool calls). Also
-# the denominator Phase 5's kill/resume experiment uses for "10% of expected
-# execution".
+# One turn is one model reply and the tool calls it asks for.
 max_turns: 40
 
-# Cumulative budgets for the whole run, independent of max_turns -- a handful
-# of long turns can exhaust either well before max_turns is reached. Leave
-# null for unbounded. max_cost_usd requires a `pricing` entry for the model
-# below, since an unpriced run has no cost to compare against.
+# Budgets for the whole run; null means no limit. max_cost_usd needs the model to
+# have a `pricing` entry below.
 max_total_tokens: null
 max_cost_usd: null
 
-# Per-request timeout, in seconds.
+# Seconds.
 request_timeout: 120.0
 
-# What the harness does when a model call times out, drops, or is rate-limited
-# (Recovery Strategy A). Five retries means six attempts; the waits between
-# them grow 1s, 2s, 4s, 8s, 16s -- about 31 seconds of patience per call, which
-# covers a restart or a rate-limit window without parking a run indefinitely.
-#
-# This is an experimental variable, not a constant: how hard a harness retries
-# changes what its reported success rate means, so it is recorded with the run.
-# Run `python -m Recovery --config Agent/config.yaml` to see the exact schedule
-# these numbers produce.
-#
-# jitter multiplies each wait by a random 0.5-1.0 so parallel workers do not
-# all come back at the same instant. A server-sent Retry-After wins over the
-# computed wait when respect_retry_after is on.
+# Strategy A: retry timeouts, dropped connections and rate limits, with growing waits.
+# `python -m Recovery --config Agent/config.yaml` prints the schedule.
 retry:
   max_retries: 5
   base_delay: 1.0
@@ -58,23 +31,8 @@ retry:
   jitter: true
   respect_retry_after: true
 
-# What the harness says back when the *agent* is the problem, rather than the
-# environment (Recovery Strategy B). Three cases: a tool call that does not fit
-# its schema, the same call producing the same result over and over, and one
-# tool failing the same way however the arguments are varied.
-#
-# A repeat only counts when the call and its result are both identical, so the
-# ordinary edit-test-edit cycle is never flagged -- running the tests twice is
-# how the job gets done, and it is only a loop when the output does not change.
-#
-# After max_nudges warnings about the same thing the run stops with
-# `agent_loop` rather than spending its remaining turns proving the point. An
-# agent that cannot get itself unstuck has failed the task, and that is a
-# result worth recording rather than a budget worth burning.
-#
-# enabled: false is the control arm for plan.md's Experiment 3 -- failures
-# still reach the model as ordinary tool results, but the harness stays quiet
-# and never ends a run for looping.
+# Strategy B: tell the agent about bad tool calls and loops, and stop the run with
+# `agent_loop` after max_nudges warnings about the same thing.
 context:
   enabled: true
   repeat_threshold: 3
@@ -83,20 +41,9 @@ context:
   window: 12
   validate_tool_calls: true
 
-# Which model takes over when the agent gets stuck (Recovery Strategy D). Only
-# a run that ends in `agent_loop` -- looping after Strategy B told it to stop --
-# escalates: a stronger model can fix a capability problem, not an API outage.
-# The stronger model gets the files as they were left plus a short summary of
-# the failed attempt, not the full transcript.
-#
-# A run starts at `model` above and can only climb from there, so with the
-# default (the top of this ladder) nothing escalates; start lower to use it, e.g.
-# `--model claude-haiku-4-5`. max_turns and the budgets cover the whole attempt,
-# not each model.
-#
-# Weakest first. Every model here needs a `pricing` entry below, or a run that
-# escalates into it reports an unknown cost. enabled: false is the control arm:
-# a stuck run stays on its own model (`restart` below may still start it over).
+# Strategy D: a stuck agent hands over to the next model up the ladder, weakest first.
+# Nothing escalates from the top, so start lower to use it. Every model here needs a
+# `pricing` entry below.
 escalation:
   enabled: true
   ladder:
@@ -104,36 +51,19 @@ escalation:
     - claude-sonnet-5
     - claude-opus-5
 
-# What happens when the agent says it is done (Recovery Strategy E). The harness
-# runs the task's setup, build and public tests; if one fails, the agent is shown
-# the failures and sent back to fix them, at most max_repairs times per task.
-# Hidden and regression tests are never used here: those are the grade.
-#
-# enabled: false is the control arm: the agent decides when it is finished.
+# Strategy E: when the agent says it is done, run the public tests and send it back if
+# one fails.
 repair:
   enabled: true
   max_repairs: 2
 
-# The last resort (Recovery Strategy F): keep the files, throw the conversation
-# away, and give the same model a fresh start with a short summary of what went
-# wrong. Used when a run is stuck and has no stronger model to go to, when a reply
-# was cut off by max_tokens, or when the work still fails after max_repairs. It
-# spends what is left of max_turns and the budgets, never more.
-#
-# enabled: false is the control arm: such a run ends there.
+# Strategy F: last resort. Keep the files, drop the conversation and start again.
 restart:
   enabled: true
   max_restarts: 1
 
-# Token rates in dollars per million tokens. Rates are configuration, not code:
-# a stale number here would silently corrupt every cost figure the project
-# reports, and a model with no entry reports an unknown cost rather than a free
-# one. Check these against https://claude.com/pricing before trusting a cost
-# number in a paper -- they were taken from Anthropic's published first-party
-# rates and are correct as of 2026-06-24. Bedrock and Vertex bill differently.
-#
-# Cache rates are not published per model as separate figures; these follow the
-# documented multipliers of the input rate (~1.25x to write, ~0.1x to read).
+# Dollars per million tokens, first-party rates as of 2026-06-24. Check against
+# https://claude.com/pricing before trusting a cost figure.
 pricing:
   claude-opus-5:
     input_per_mtok: 5.00

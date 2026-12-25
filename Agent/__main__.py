@@ -6,16 +6,7 @@
     python -m Agent requests-001-netrc-empty-default --resume    # finish a killed run
     python -m Agent requests-001-netrc-empty-default --replay    # the oracle agent
 
-Defaults come from Agent/config.yaml, so the model and the budgets are edited in
-one hand-written file rather than passed on the command line every time; --model
-and --max-turns override it for a one-off.
-
-Every turn is checkpointed to --state-root, so a run killed at any point can be
-finished later with --resume. That costs a tree copy per turn, which is nothing
-beside the model call it sits next to; --no-checkpoints turns it off anyway.
-
-This is the only entry point that spends money, so it says what it is about to
-do before it does it, and --dry-run stops right there.
+Defaults come from Agent/config.yaml.
 """
 from __future__ import annotations
 

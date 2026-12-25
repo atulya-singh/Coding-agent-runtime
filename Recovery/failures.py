@@ -1,24 +1,7 @@
-"""What went wrong, named -- the vocabulary the rest of recovery is written in.
+"""What went wrong, named, and whether doing it again could help.
 
-Two things live here and they are deliberately separate:
-
-    what kind of failure this was      FailureType, for the record
-    whether doing it again could help  Failure.retryable, for the policy
-
-They are separate because most of the taxonomy is about failures nothing can
-retry its way out of, and because "retry rate by failure type" (plan.md's
-metrics) is only a question you can ask if both are written down per event.
-
-Classification walks the exception's MRO by *class name* rather than using
-isinstance. That keeps this module import-free: `Agent.client` imports the
-anthropic SDK lazily so the scripted path needs no SDK at all, and a recovery
-layer that dragged the SDK back in at import time would undo that. The status
-code is consulted second, which covers provider errors this table has never
-heard of -- a 503 from a class added next quarter is still a 503.
-
-Unrecognised failures are deliberately *not* retryable. Retrying an unknown
-exception five times turns one clear traceback into six, thirty-one seconds
-later, and a programming error is not a transient one.
+Exceptions are matched by class name so this module never imports the SDK, then by
+status code. Unknown failures are not retried.
 """
 from __future__ import annotations
 
@@ -40,18 +23,11 @@ class FailureType(str, Enum):
     AGENT_LOOP = "agent_loop"
     INVALID_TOOL_CALL = "invalid_tool_call"
 
-    # Three the taxonomy predates, added because folding them into the list
-    # above would have made the record say something untrue:
-    #: 429 and 529. Not a timeout (the call arrived) and not a network failure
-    #: (the wire was fine); it is the one failure with a known, server-supplied
-    #: answer to "when should I try again". RESOURCE_LIMIT is reserved for the
-    #: sandbox's own CPU/memory/pid ceilings, which are a different event.
+    #: 429 and 529. RESOURCE_LIMIT is the sandbox's own CPU/memory/pid ceilings.
     RATE_LIMIT = "rate_limit"
-    #: A 4xx that will fail identically every time -- a bad key, a mistyped
-    #: model id, a malformed request. Distinct from Agent.loop's REFUSAL, which
-    #: is the model declining a well-formed request.
+    #: A 4xx that will fail every time, such as a bad key or a mistyped model id.
     INVALID_REQUEST = "invalid_request"
-    #: Nothing recognised it. Never retried; see the module docstring.
+    #: Nothing recognised it. Never retried.
     UNKNOWN = "unknown"
 
 
@@ -73,9 +49,8 @@ class Failure:
         }
 
 
-#: Exception class name -> (what it was, is doing it again worth anything).
-#: Keyed by name so this module never imports the SDK; the MRO walk below means
-#: a subclass is classified as its nearest listed ancestor.
+#: Exception class name -> (what it was, whether to retry). A subclass counts as
+#: its nearest listed ancestor.
 _BY_NAME = {
     # -- the model call did not complete in time ----------------------------
     "APITimeoutError": (FailureType.MODEL_TIMEOUT, True),
@@ -90,9 +65,7 @@ _BY_NAME = {
     "ConnectError": (FailureType.NETWORK_FAILURE, True),
     "RemoteProtocolError": (FailureType.NETWORK_FAILURE, True),
     "ConnectionError": (FailureType.NETWORK_FAILURE, True),
-    # A response that arrived but did not parse. Transient far more often than
-    # not, and the alternative -- failing the whole run on one bad frame -- is
-    # worse than one extra call.
+    # A response that did not parse. Usually transient, so worth another call.
     "APIResponseValidationError": (FailureType.NETWORK_FAILURE, True),
     # -- the provider said "not now" ----------------------------------------
     "RateLimitError": (FailureType.RATE_LIMIT, True),
@@ -107,13 +80,8 @@ _BY_NAME = {
     "NotFoundError": (FailureType.INVALID_REQUEST, False),
     "UnprocessableEntityError": (FailureType.INVALID_REQUEST, False),
     "RequestTooLargeError": (FailureType.INVALID_REQUEST, False),
-    # -- sandbox-side, recorded but not retried here ------------------------
-    # A tool timeout has already cost the container: Sandbox._run destroys it,
-    # because killing `docker exec` on the host leaves the process running
-    # inside. So by the time this is classified there is nothing left to call
-    # into, and repeating the call is not a recovery -- rebuilding from a
-    # checkpoint is. That is a run-level operation: Strategy C, in
-    # Agent.run.run_task_with_rollback.
+    # Sandbox-side, not retried here: the timeout already destroyed the container,
+    # so Strategy C rebuilds it instead.
     "ToolTimeoutError": (FailureType.TOOL_TIMEOUT, False),
     "SandboxToolError": (FailureType.COMMAND_FAILURE, False),
 }
@@ -128,9 +96,8 @@ def classify(exc: BaseException) -> Failure:
     error = str(exc) or repr(exc)
     name = type(exc).__name__
 
-    # Nearest listed ancestor wins: the SDK's APITimeoutError subclasses
-    # APIConnectionError, and it appears first in its own MRO, so a timeout is
-    # reported as a timeout rather than as the connection error it inherits.
+    # Nearest listed ancestor wins, so a timeout is not reported as the
+    # connection error it inherits from.
     for klass in type(exc).__mro__:
         known = _BY_NAME.get(klass.__name__)
         if known is not None:
@@ -150,12 +117,7 @@ def classify(exc: BaseException) -> Failure:
 
 
 def retry_after_seconds(exc: BaseException) -> Optional[float]:
-    """The server's own answer to "when should I come back", if it gave one.
-
-    Only the numeric form is read. The HTTP-date form is legal but the SDK does
-    not send one, and guessing at a date parse to save a rare case would risk
-    turning a 2-second wait into a 2-hour one on a clock skew.
-    """
+    """The server's Retry-After in seconds, if it sent a numeric one."""
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None)
     if headers is None:

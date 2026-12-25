@@ -1,19 +1,9 @@
 """Strategy D: when the agent is stuck, hand the task to a stronger model.
 
-    haiku -- stuck (agent_loop) --> sonnet -- stuck --> opus -- stuck --> give up
+    haiku -- stuck (agent_loop) --> sonnet -- stuck --> opus
 
-Triggered by StopReason.AGENT_LOOP only: the agent looped, was told so by
-Strategy B, and kept looping. That is a capability failure, which a stronger
-model can plausibly fix. MODEL_ERROR is deliberately not a trigger -- the API
-failing is not something a different model on the same API will fix.
-
-The stronger model does not get the weaker one's transcript. It gets the task,
-the files as the weaker model left them (restored from the checkpoint), and a
-short summary of what was tried -- enough to avoid repeating a dead end without
-being anchored to it.
-
-The ladder is configuration, not code: which model counts as "stronger" is a
-judgement the person running the experiment makes, and price is part of it.
+The new model gets the task, the files as they were left and a short summary, not
+the transcript. An API failure never triggers this.
 """
 from __future__ import annotations
 
@@ -67,11 +57,7 @@ def validate_escalation_policy(policy: EscalationPolicy) -> List[str]:
 
 
 def next_model(ladder: List[str], current: str) -> Optional[str]:
-    """The next model up the ladder, or None if there is nowhere left to go.
-
-    A model not on the ladder also gives None: there is no way to know where
-    it ranks, and guessing would be escalating to something possibly weaker.
-    """
+    """The next model up the ladder, or None at the top or if `current` is not on it."""
     if current not in ladder:
         return None
     position = ladder.index(current)
@@ -87,17 +73,11 @@ STUCK_OPENING = "A previous attempt with a weaker model got stuck and was stoppe
 def summarize_attempt(
     tool_calls: List[dict], interventions: List[dict], opening: str = STUCK_OPENING
 ) -> str:
-    """A short note for the next agent: what was tried, and what failed.
-
-    Built from the checkpoint's records, not by asking a model -- free, cannot
-    fail, and the same run always produces the same summary.
-    """
+    """A short note for the next agent, built from the records without asking a model."""
     if not tool_calls and not interventions:
         return f"{opening} It had not called any tools."
 
-    # Only edits that actually happened: a refused call (dispatched=False) or a
-    # failed write left the file as it was, and claiming otherwise would send
-    # the next agent looking for changes that are not there.
+    # Only edits that actually happened; refused and failed writes changed nothing.
     edited = sorted(
         {
             str(call["arguments"].get("path", "?"))

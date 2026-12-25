@@ -2,17 +2,7 @@
 
     generate -> tool_use blocks -> execute in the sandbox -> tool_result blocks -> generate
 
-There is no separate planning call and no separate verification call. Both were
-considered and left out: planning-vs-direct-execution is one of the experiments
-plan.md Phase 13 exists to measure, so hardcoding it here would foreclose the
-comparison, and a model asked to judge whether a tool did what it asked adds a
-second opinion where there is already a fact -- the ToolResult, and the test run
-the model can trigger itself. Principle 1 applies inside the loop, not only at
-grading time.
-
-Every exit is a named StopReason rather than a bare bool, because "the model
-said it was done", "it ran out of turns" and "the API failed" are three
-different events and Principle 5 turns on telling them apart.
+Every exit is a named StopReason, so an agent failure is never mistaken for a harness one.
 """
 from __future__ import annotations
 
@@ -32,14 +22,10 @@ from .pricing import cost_usd
 from .prompts import build_initial_messages, build_system_prompt
 from .tools import FINISH_TOOL_NAME, build_tool_specs
 
-#: Cap on one tool result reaching the model. The sandbox already truncates
-#: command output, but a read_file or search_code can still be arbitrarily
-#: large, and one of those can otherwise consume a whole context window.
+#: Cap on one tool result reaching the model, so a big file cannot fill the context.
 MAX_TOOL_OUTPUT_CHARS = 20_000
 
-#: The status of a snapshot taken while the run is still going. Every other
-#: status is a StopReason value, so one field answers both "is this run over"
-#: and "why did it end".
+#: Status of a snapshot taken mid-run. Every other status is a StopReason value.
 IN_PROGRESS = "in_progress"
 
 
@@ -54,20 +40,11 @@ class StopReason(str, Enum):
     #: continuing from it would send the API a malformed request.
     MAX_OUTPUT_TOKENS = "max_output_tokens"
     MODEL_ERROR = "model_error"
-    #: The agent repeated itself past the point of learning anything, and kept
-    #: doing it after being told. Like MAX_TURNS and BUDGET this is a limit this
-    #: project chose -- the harness is fine and the agent did not decide to
-    #: stop, so it belongs in neither bucket below. It is a real result: an
-    #: agent that cannot get itself unstuck has failed the task.
+    #: The agent kept repeating itself after being told. Counts as a failed attempt.
     AGENT_LOOP = "agent_loop"
-    #: A safety classifier declined the request. Deliberately in neither bucket
-    #: below: the harness did not break and the agent did not decide anything,
-    #: so the run measures nothing and belongs in neither rate.
+    #: A safety classifier declined the request. Neither a harness nor an agent failure.
     REFUSAL = "refusal"
-    #: The container is gone -- Sandbox tears itself down when a command times
-    #: out, since a killed `docker exec` leaves the process inside still running.
-    #: Every later tool call would fail identically, so stop instead of spending
-    #: the remaining turns talking to a dead environment.
+    #: The container is gone (a command timed out), so every later call would fail too.
     SANDBOX_GONE = "sandbox_gone"
 
     @property
@@ -77,11 +54,7 @@ class StopReason(str, Enum):
 
     @property
     def is_infrastructure(self) -> bool:
-        """Did the harness break, rather than the agent fail? (Principle 5.)
-
-        MAX_TURNS and BUDGET are deliberately not here: those are limits this
-        project chose, and a run that hits one is a real result about the model.
-        """
+        """Did the harness break, rather than the agent fail? Hitting a limit does not count."""
         return self in (StopReason.MODEL_ERROR, StopReason.SANDBOX_GONE)
 
 
@@ -121,14 +94,10 @@ class AgentRun:
     summary: str = ""
     #: Why the run broke, for the reasons that are failures.
     error: str = ""
-    #: Every transient failure the harness absorbed (Recovery.RetryAttempt
-    #: dicts). A retried run looks identical to a clean one in every other
-    #: field, so without this the environment always looks healthy.
+    #: Every transient failure the harness absorbed (Recovery.RetryAttempt dicts).
     retries: List[dict] = field(default_factory=list)
     #: Everything the harness told the agent about its own behaviour
-    #: (Recovery.Guidance dicts): rejected tool calls, loops, repeated
-    #: failures. The other half of the same question -- retries say what the
-    #: environment did to the run, these say what the harness did to the agent.
+    #: (Recovery.Guidance dicts).
     interventions: List[dict] = field(default_factory=list)
 
     @property
@@ -155,16 +124,9 @@ class AgentRun:
 
 @dataclass
 class Snapshot:
-    """The loop's state at a turn boundary, for whoever wants to persist it.
+    """The loop's state at a turn boundary, the only point a run can resume from.
 
-    A turn boundary is the only point a run can be resumed from. Between them a
-    tool_use block may not yet have its tool_result, and the API rejects a
-    message list in that state outright -- so a half-turn is not a state anything
-    could continue from, however faithfully it were written to disk.
-
-    Deliberately not a checkpoint: no ids, no parents, no diff, nothing about
-    where it might be stored. The loop hands this out and stays ignorant of what
-    happens next, the same way it stays ignorant of the container.
+    Mid-turn, a tool_use may have no tool_result yet, and the API rejects that.
     """
 
     task_id: str
@@ -241,19 +203,14 @@ class AgentLoop:
         self.config = config or client.config
         self.system = build_system_prompt(task)
         self.tool_specs = build_tool_specs(toolset)
-        #: Recovery Strategy B. Built from config rather than injected in the
-        #: normal case, and given the same specs the model was given so its
-        #: complaints quote the contract the model actually saw. Pass
-        #: `ContextPolicy(enabled=False)` for the control arm.
+        #: Strategy B. Gets the same tool specs the model was given.
         self.advisor = advisor or ContextAdvisor(
             getattr(self.config, "context", None) or ContextPolicy(), self.tool_specs
         )
         #: Called at every turn boundary and once at the end. A plain callable
         #: rather than a checkpoint store, so persistence stays out of here.
         self.on_turn = on_turn
-        #: `{messages, tool_calls, usage, turns}` from an earlier run of the same
-        #: task. A plain dict on purpose: this module must not learn about the
-        #: on-disk checkpoint format, nor that one exists.
+        #: `{messages, tool_calls, usage, turns}` from an earlier run of this task.
         self.resume_from = resume_from
 
     def run(self) -> AgentRun:
@@ -261,24 +218,16 @@ class AgentLoop:
         messages = list(prior.get("messages") or []) or build_initial_messages(self.task)
         usage = add_usage(zero_usage(), prior.get("usage") or {})
         tool_calls = list(prior.get("tool_calls") or [])
-        # Carried across the resume: max_turns and the budgets bound the attempt
-        # at the task, not the process that happens to be making it. Resetting
-        # them would hand a resumed run a second full allowance.
+        # Carried over: the budgets cover the whole attempt, not each process.
         turns = int(prior.get("turns") or 0)
-        # Also carried: the retries the killed run absorbed. A recovered run
-        # that reported only its own would understate how much the environment
-        # actually misbehaved, which is exactly what this field is for.
+        # Also carried over, so the record covers the whole attempt.
         prior_retries = list(prior.get("retries") or [])
-        # The advisor itself starts fresh on a resume: its history is keyed on
-        # tool *outputs*, and those are not kept on the record. The agent still
-        # sees every earlier nudge, because they are in the conversation it is
-        # handed back.
+        # The advisor itself starts fresh: the tool outputs it compares are not saved.
         prior_interventions = list(prior.get("interventions") or [])
 
         def retries() -> List[dict]:
-            # A rollback resumes with the same client, whose log still holds
-            # retries the checkpoint already carried. Entries are timestamped,
-            # so an equal one is the same retry and not a second like it.
+            # After a rollback the client's log still holds retries already carried
+            # over. Entries are timestamped, so equal ones are the same retry.
             return prior_retries + [r for r in self._client_retries() if r not in prior_retries]
 
         def interventions() -> List[dict]:
@@ -321,9 +270,7 @@ class AgentLoop:
                 interventions=interventions(),
             )
 
-        # Before the first call to the model: a run killed in its opening
-        # seconds still leaves something to resume from, and `latest` exists for
-        # anything watching from the moment the run starts.
+        # Saved before the first model call, so even an early kill can be resumed.
         record(IN_PROGRESS)
 
         while True:
@@ -363,11 +310,8 @@ class AgentLoop:
                     results.append(tool_result_block(block["id"], "acknowledged"))
                     continue
 
-                # Checked against the schema before it becomes a command. A
-                # call that cannot work is answered with the contract it broke,
-                # rather than with whatever the underlying function would have
-                # raised -- the model has seen the schema and has never seen
-                # the Python signature.
+                # Checked against the schema first, so the model is told which rule it
+                # broke instead of seeing a Python error.
                 rejection = self.advisor.check_call(name, arguments)
                 if rejection is not None:
                     tool_calls.append(
@@ -400,16 +344,11 @@ class AgentLoop:
                 if guidance is not None:
                     notes.append(guidance.message)
 
-            # Harness notes go in their own text block after the tool results,
-            # never inside one: tool output stays exactly what the tool said,
-            # and a remark about the agent's behaviour is visibly not something
-            # a tool produced.
+            # Harness notes get their own text block, never mixed into tool output.
             content = results + ([{"type": "text", "text": "\n\n".join(notes)}] if notes else [])
             messages.append({"role": "user", "content": content})
 
-            # Checked before `finish`: if the container died, nothing the model
-            # says about being done can be acted on -- the diff can no longer be
-            # collected -- and the run must be attributed to the harness.
+            # Checked before `finish`: with the container gone there is no diff to collect.
             if self._sandbox_gone():
                 return finish(
                     StopReason.SANDBOX_GONE,
@@ -420,9 +359,7 @@ class AgentLoop:
             if summary is not None:
                 return finish(StopReason.FINISHED, summary=summary)
 
-            # Checked after `finish`: an agent that announced it was done in the
-            # same turn it repeated itself gets to be done. Only a run that is
-            # still going and still going nowhere is stopped for it.
+            # Checked after `finish`: an agent that says it is done gets to be done.
             if self.advisor.escalated is not None:
                 return finish(
                     StopReason.AGENT_LOOP,
@@ -449,12 +386,7 @@ class AgentLoop:
         }
 
     def _client_retries(self) -> List[dict]:
-        """What the model client has retried so far, if it keeps a log.
-
-        Read through getattr for the same reason `_sandbox_gone` is: the loop
-        runs against anything exposing `generate`, and a scripted client should
-        not have to grow a retry log it will never write to.
-        """
+        """The client's retry log, or empty if it keeps none (scripted clients do not)."""
         log = getattr(self.client, "retry_log", None)
         if log is None:
             return []
@@ -462,12 +394,7 @@ class AgentLoop:
         return to_dicts() if to_dicts is not None else [dict(entry) for entry in log]
 
     def _sandbox_gone(self) -> bool:
-        """True once the toolset has no live container behind it.
-
-        Read through getattr so the loop still runs against any object exposing
-        `call`/`tool_specs` -- the scripted toolset the selftest uses has no
-        sandbox at all, and should not need to grow a fake one.
-        """
+        """True once the toolset's container is gone. Scripted toolsets have none."""
         sandbox = getattr(self.toolset, "sandbox", None)
         return sandbox is not None and getattr(sandbox, "container_id", "live") is None
 

@@ -1,30 +1,13 @@
-"""Phase 6: the recovery manager. Strategies A to F.
+"""Phase 6: the recovery manager. Imports nothing from the other packages.
 
-A leaf package on purpose. It imports nothing from Agent, Sandbox, Execution,
-Evaluation, State or Tasks, so every one of them can call into it without a
-cycle and without dragging the rest of the system into a unit test.
+    A  retry                 retry.py       timeouts, drops, rate limits
+    B  retry with context    context.py     tell the agent about bad calls and loops
+    C  rollback              rollback.py    rebuild from the last good checkpoint
+    D  escalate model        escalation.py  hand a stuck task to a stronger model
+    E  verifier-guided       repair.py      show a finished agent the tests it broke
+    F  restart               restart.py     same files, new conversation
 
-plan.md Phase 6 lists six strategies. This package holds the policy for each one,
-plus the failure taxonomy they are written in:
-
-    A  retry                 retry.py    -- absorb what the agent could not have
-                                            helped: timeouts, drops, rate limits
-    B  retry with context    context.py  -- name what the agent did wrong and
-                                            hand it back: bad calls, loops
-    C  rollback              rollback.py    -- rebuild from the last good
-                                            checkpoint (driven from Agent/run.py)
-    D  escalate model        escalation.py  -- hand a stuck task to a stronger
-                                            model (driven from Agent/run.py)
-    E  verifier-guided       repair.py      -- show a finished agent the tests it
-                                            broke (driven from Agent/run.py)
-    F  restart               restart.py     -- same files, new conversation, when
-                                            nothing else is left (driven from
-                                            Agent/run.py)
-
-The split between A and B is the useful one. A is invisible to the agent by
-design -- a rate limit is not something it can act on, and telling it would only
-spend context. B is the opposite: the only thing that can fix the failure is the
-agent, so the failure is the message.
+Agent/run.py drives C to F.
 """
 from .context import (
     DEFAULT_FAILURE_THRESHOLD,

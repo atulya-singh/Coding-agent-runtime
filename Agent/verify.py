@@ -1,12 +1,6 @@
-"""Check an agent's claim that it is done, using only what it could have checked.
+"""Check an agent's claim that it is done, using only tests it could have run itself.
 
-Runs in the agent's own container, after its diff has been collected: a test
-that hangs destroys the container, and by then there is nothing left in it to
-lose. Reusing it also means a run that passes pays for its tests and not for a
-second environment.
-
-This is feedback, not a grade. The grade still comes from Evaluation, in a clean
-container, with tests the agent never sees.
+Runs in the agent's container after the diff is collected. Feedback, not a grade.
 """
 from __future__ import annotations
 
@@ -40,9 +34,7 @@ class Verification:
     def repairable(self) -> bool:
         """Can the agent be sent back to fix this?
 
-        Not when setup is what broke. A repair starts by building a container
-        from the same diff and running the same setup, so it would fail before
-        the agent got a turn, and a finished run would be lost to it.
+        Not if setup broke: the repair container would fail the same way.
         """
         return not self.passed and self.stage != SETUP
 
@@ -57,9 +49,7 @@ class Verification:
 
 
 def verify(sandbox: Sandbox, task: Task, setup_timeout: float) -> Verification:
-    # Setup again, because the container was set up before the agent changed
-    # anything: an agent that swapped a dependency is right, and would look
-    # wrong in an environment that still has the old one.
+    # Setup again, because the agent may have changed a dependency.
     checks = [(SETUP, step, setup_timeout) for step in task.setup]
     if task.build:
         checks.append((BUILD, task.build, DEFAULT_BUILD_TIMEOUT))

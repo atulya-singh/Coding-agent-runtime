@@ -1,11 +1,4 @@
-"""Agent configuration: how the loop talks to a model, not what it's solving.
-
-Kept separate from Tasks.schema.Task on purpose -- a Task describes what to
-solve and how it's graded; AgentConfig describes the model and the budgets the
-loop runs under. The two only meet at run time (a future Agent.run.run_task
-takes both), so a task's grading contract never depends on which model or
-budget attempted it.
-"""
+"""Agent configuration: the model and budgets a run uses, not the task it solves."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -31,58 +24,39 @@ CONFIG_FILENAME = "agent_config.yaml"
 THINKING_MODES = ("adaptive", "off")
 #: output_config.effort. Unsupported on Haiku 4.5, which rejects the field.
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-#: Models that answer a 400 to both adaptive thinking and `effort`. The client
-#: leaves both fields out for these, so one config can drive a whole ladder.
-#: Prefixes, because a dated id (claude-haiku-4-5-20251001) is the same model.
+#: Model prefixes that reject both adaptive thinking and `effort`; the client
+#: leaves those fields out for them.
 NO_ADAPTIVE_OR_EFFORT = ("claude-haiku-4-5",)
 
 
 @dataclass
 class AgentConfig:
     model: str = DEFAULT_MODEL
-    # Per-request output cap passed to the Messages API. A coding agent writes
-    # whole files in one block, and a turn cut off at max_tokens is thrown away
-    # (its last tool call may be truncated), so this is not a place to economise.
+    # Output cap per request. A turn cut off here is thrown away, so leave room.
     max_tokens: int = 16000
-    # How hard the model thinks before answering, and how deeply. Both are real
-    # experimental variables -- plan.md Phase 13 compares reasoning strategies --
-    # so they are recorded in config rather than hardcoded at the call site.
+    # Whether the model thinks before answering, and how deeply.
     thinking: str = "adaptive"
     effort: str = "high"
     # Hard stop on loop iterations. Also the denominator Phase 5's kill/resume
     # experiment uses for "10% of expected execution" -- see plan.md Phase 5.
     max_turns: int = 40
-    # Cumulative budgets for the whole run, independent of max_turns (a handful
-    # of long turns can exhaust either well before max_turns is reached).
-    # None means unbounded.
+    # Budgets for the whole run, separate from max_turns. None means unbounded.
     max_total_tokens: Optional[int] = None
     max_cost_usd: Optional[float] = None
     # Per-request timeout, in seconds.
     request_timeout: float = 120.0
-    # What happens when a request times out, drops, or comes back 429. Held
-    # here rather than inside ModelClient because it is an experimental
-    # variable like the rest of this file -- how much retrying a harness does
-    # is part of what a reported success rate means.
+    # Retries for timeouts, dropped connections and rate limits (Strategy A).
     retry: RetryPolicy = field(default_factory=RetryPolicy)
-    # What the harness says back to the agent when the agent is the problem --
-    # a malformed tool call, a loop, a command that keeps failing the same way.
-    # Also an experimental variable: plan.md Experiment 3 compares a run that
-    # gets told against one that does not, and `enabled: false` is that control.
+    # What the agent is told about bad tool calls and loops (Strategy B).
     context: ContextPolicy = field(default_factory=ContextPolicy)
-    # Which stronger model takes over when the agent is stuck (Recovery
-    # Strategy D). An experimental variable like the two above: a success rate
-    # with escalation on is a claim about the ladder, not about `model` alone.
+    # Which stronger model takes over from a stuck agent (Strategy D).
     escalation: EscalationPolicy = field(default_factory=EscalationPolicy)
-    # Whether an agent that says it is done has that checked, and how often it
-    # is sent back (Recovery Strategy E). plan.md's Experiment 2 compares the
-    # two, and `enabled: false` is the agent-decides arm.
+    # Whether finished work is checked, and how often it is sent back (Strategy E).
     repair: RepairPolicy = field(default_factory=RepairPolicy)
     # Whether a run nothing above could save is started over with its files
     # kept (Recovery Strategy F).
     restart: RestartPolicy = field(default_factory=RestartPolicy)
-    # Token rates per model, keyed by model id. Not hardcoded in pricing.py: see
-    # that module for why. A model missing here reports an unknown cost rather
-    # than a zero one.
+    # Token rates by model id. A missing model reports an unknown cost, not zero.
     pricing: Dict[str, ModelPricing] = field(default_factory=dict)
 
     @property

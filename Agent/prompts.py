@@ -1,10 +1,6 @@
 """What the model is told about the job and the environment.
 
-Split the way the API splits: the system prompt is standing context about the
-harness (where the code is, how to finish), the first user message is the task
-itself. Nothing here mentions hidden tests or the reference solution -- those
-are grading-only (Tasks/schema.py) and never reach the container the agent
-works in, let alone its context.
+Never mentions the hidden tests or the reference solution.
 """
 from __future__ import annotations
 
@@ -45,11 +41,9 @@ def build_initial_messages(task: Task) -> list:
 
 
 def build_handoff_messages(task: Task, summary: str) -> list:
-    """The opening message for an agent taking over from an earlier attempt,
-    whether it is a stronger model or the same one starting over.
+    """The opening message for a stronger model, or for the same one starting over.
 
-    The task is word for word what the first agent was given. The harness's note
-    sits in its own block, so it is visibly not part of the task.
+    The harness's note is a separate block, so it is visibly not part of the task.
     """
     return [
         {

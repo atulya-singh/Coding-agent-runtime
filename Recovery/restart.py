@@ -1,24 +1,10 @@
 """Strategy F: throw the conversation away, keep the files, and start again.
 
-The last resort, for a run nothing else can save. A long conversation full of
-failed attempts pulls the next attempt towards the same mistakes; the same model
-reading the same files without it may well see what it missed.
+The last resort, used after:
 
-Three endings lead here:
-
-    agent_loop          stuck, with no stronger model to hand over to (Strategy D
-                        goes first when there is one)
-    max_output_tokens   a reply was cut off, so its last tool call may be half
-                        written and the conversation cannot be continued
-    failed_checks       it finished, and its work still fails a check after every
-                        repair Strategy E allows
-
-Running out of turns or money is not one of them. Those limits cover the whole
-attempt, so there would be nothing to restart with.
-
-The new agent gets the task, the files as they were left, and a short summary of
-what happened. Agent/run.py does the restarting; this module holds the policy,
-the record, and what the new agent is told.
+    agent_loop          stuck, with no stronger model to hand over to
+    max_output_tokens   a reply was cut off, so the conversation cannot continue
+    failed_checks       the work still fails after every repair
 """
 from __future__ import annotations
 

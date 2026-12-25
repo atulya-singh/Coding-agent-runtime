@@ -1,16 +1,6 @@
 """Turn the loop's per-turn snapshots into saved checkpoints.
 
-This is the only place that holds all three things at once: the snapshot the
-loop hands out, the container the work happened in, and the store it goes to.
-Keeping it here is what lets `Agent.loop` stay ignorant of checkpointing and
-`State.checkpoint` stay ignorant of agents.
-
-The expensive half is the diff. It is taken fresh at every turn boundary rather
-than accumulated incrementally, because an incremental record would have to
-model what each tool did to the filesystem -- and `run_command` can do anything.
-Copying the tree out and diffing it asks the container what actually happened
-instead of predicting it, which is the same reason `Evaluation` grades a patch
-rather than trusting a log.
+The diff is taken fresh each turn, because `run_command` can change anything.
 """
 from __future__ import annotations
 
@@ -97,13 +87,7 @@ class CheckpointRecorder:
         return checkpoint
 
     def _current_diff(self):
-        """The work so far, or why it could not be taken.
-
-        Never raises. A container that has torn itself down after a timeout is a
-        normal ending, not a bug, and the terminal checkpoint for that run still
-        has a conversation worth keeping -- it is only the *resuming* of such a
-        checkpoint that has to be refused, which `Checkpoint.resumable` does.
-        """
+        """The work so far, or why it could not be taken. Never raises."""
         if getattr(self.sandbox, "container_id", None) is None:
             return "", "", {}, "the container was gone before the diff could be taken"
         try:

@@ -1,32 +1,7 @@
-"""One task, end to end: a real container, a real model, a real diff.
+"""One task, end to end: container, setup, agent loop, diff and optional grade.
 
-This is the seam the loop was built against. `AgentLoop` knows only about a
-toolset and a client; everything a real attempt also needs -- a pristine
-checkout, a container, the task's setup steps, the diff at the end, optionally
-the Phase 4 grade -- is assembled here, so the loop stays testable without any
-of it.
-
-The order matters, and each step is a different kind of failure:
-
-    export the base commit      host-side git; ours if it breaks
-    start the container         infrastructure
-    run task.setup              infrastructure -- a broken environment is not a
-                                failed agent, and must not be counted as one
-    install the toolhost        infrastructure; done before the first token is
-                                spent, so a protocol mismatch costs nothing
-    run the loop                the agent's attempt
-    collect the diff            the unit of record; graded in a *different*
-                                container, never this one
-
-The model client is built here, on the host, and is never passed to the Sandbox
-or the toolset. That is what keeps the Phase 1 rule -- no credentials in the
-container -- a property of the wiring rather than a habit.
-
-Resuming a killed run is the same function with two additions: the checkpoint's
-accumulated diff is applied to the base export before the container starts, and
-the loop is handed the conversation it had reached. Deliberately not a separate
-`resume()` -- one code path means a recovered run cannot drift from a fresh one,
-which is the only thing that makes their grades comparable.
+The model client stays on the host and is never passed to the sandbox. Resuming
+uses the same path as a fresh run, with the saved diff applied first.
 """
 from __future__ import annotations
 
@@ -101,13 +76,10 @@ class TaskRun:
     infrastructure_error: str = ""
     duration_ms: float = 0.0
     #: The last checkpoint this attempt wrote, and the one it started from.
-    #: Together they are the claim "this grade came from a recovered run", and
-    #: they are on the record so that claim can be checked rather than trusted.
     checkpoint_id: str = ""
     resumed_from: str = ""
-    #: Handoffs to a stronger model (Recovery.EscalationStep dicts), oldest
-    #: first. `model` and `agent` describe the last model to work on the task;
-    #: the totals below cover every model that did.
+    #: Handoffs to a stronger model (Recovery.EscalationStep dicts), oldest first.
+    #: `model` and `agent` describe the last model; the totals cover all of them.
     escalations: List[dict] = field(default_factory=list)
     #: Times the container was lost and rebuilt (Recovery.RollbackStep dicts).
     rollbacks: List[dict] = field(default_factory=list)
@@ -144,12 +116,7 @@ class TaskRun:
         return not self.infrastructure_error and self.agent is not None
 
     def agent_record(self) -> dict:
-        """The `agent` block on an EvaluationResult.
-
-        `Evaluation.result` has carried this field as a plumbed-but-empty dict
-        since Phase 4, waiting for exactly this: who attempted the task, under
-        what budget, and what it cost.
-        """
+        """The `agent` block on an EvaluationResult: who attempted the task, and its cost."""
         lineage = {
             "checkpoint_id": self.checkpoint_id,
             "resumed_from": self.resumed_from,
@@ -177,13 +144,9 @@ class TaskRun:
             "total_tokens": total_tokens(self.usage),
             "cost_usd": self.cost_usd,
             "summary": run.summary,
-            # How much the environment had to be worked around to produce this
-            # grade. A solved task that needed four retries and one that needed
-            # none are not the same evidence about the harness.
+            # How often the environment had to be worked around.
             "retries": len(run.retries),
-            # And how much it had to be told about its own behaviour. The other
-            # half of the same question: one counts what the environment did to
-            # the run, the other what the harness did to the agent.
+            # How often the agent had to be told about its own behaviour.
             "interventions": len(run.interventions),
             **lineage,
         }
@@ -220,12 +183,9 @@ def run_task(
     store: Optional[CheckpointStore] = None,
     resume_from: Optional[Checkpoint] = None,
 ) -> TaskRun:
-    """Attempt one task and return what happened. Never raises for a failed
-    attempt -- a failure is a result, and the record says whose it was.
+    """Attempt one task and return what happened. A failed attempt does not raise.
 
-    Pass `store` to checkpoint every turn, and `resume_from` to continue a run
-    that was interrupted. Resuming needs a store too: a recovered run that could
-    not itself be recovered would be a strange thing to measure.
+    Pass `store` to checkpoint every turn. `resume_from` needs a store too.
     """
     config = config or RunConfig()
     agent_config = agent_config or getattr(client, "config", None) or AgentConfig()
@@ -256,18 +216,13 @@ def run_task(
             )
         export_commit(repo_path, task.commit, base)
 
-        # What every diff is taken against. On a resumed run the container starts
-        # from work already done, but the patch that gets graded still has to be
-        # the whole change since the base commit -- so the tree the container is
-        # seeded from and the tree it is compared to stop being the same thing,
-        # and a second pristine export is what keeps the comparison honest.
+        # What every diff is taken against. A resumed container starts from work already
+        # done, so it needs a second, untouched export to compare with.
         diff_base = base
         if resume_from is not None and resume_from.patch_text:
             diff_base = workspace / "pristine"
             export_commit(repo_path, task.commit, diff_base)
-            # Replayed onto the export before the container sees it, so a
-            # recovered environment is built the way a graded one is: base commit
-            # plus a diff, never a filesystem rescued from a dead container.
+            # Rebuilt as base commit plus diff, the same way a graded run is.
             apply_patch(Patch.from_text(resume_from.patch_text), base)
 
         # Host-side, before the container exists, and deliberately not reachable
@@ -334,15 +289,9 @@ def run_task_with_rollback(
     resume_from: Optional[Checkpoint] = None,
     run_fn: Callable[..., TaskRun] = run_task,
 ) -> TaskRun:
-    """Strategy C: attempt the task, and if the sandbox dies out from under it
-    (StopReason.SANDBOX_GONE), automatically rebuild from the last good
-    checkpoint and keep going -- up to `max_rollbacks` times -- instead of returning a
-    dead run. Any other stop reason is returned as-is, unjudged.
+    """Strategy C: if the sandbox dies, rebuild from the last good checkpoint.
 
-    `run_fn` defaults to `run_task` and exists so a test can substitute a
-    scripted stand-in instead of a real container -- the same reason
-    `Recovery.retry_call` takes `sleep` and `classifier` as arguments rather
-    than calling the real ones directly.
+    At most `max_rollbacks` times. `run_fn` is injectable for tests.
     """
     if store is None:
         # Nothing to roll back to without checkpoints -- one attempt, same as run_task.
@@ -380,12 +329,7 @@ def run_task_with_rollback(
 
 
 def _rolled_back(checkpoint: Checkpoint, dead: AgentRun) -> Checkpoint:
-    """`checkpoint`, charged for the turn that was lost and with the agent told.
-
-    The files, conversation and tool history go back. What the lost turn used
-    does not: its tokens were paid for and its turn was taken, and forgetting
-    that would understate the cost and stretch the budgets.
-    """
+    """`checkpoint`, with the lost turn's usage still counted and the agent told."""
     tool, error = fatal_call(dead.tool_calls, dead.turns)
     step = RollbackStep(
         from_turn=dead.turns,
@@ -425,22 +369,13 @@ def run_task_with_recovery(
 ) -> TaskRun:
     """Attempt the task with every run-level recovery strategy in play.
 
-    Each pass runs one stretch, with Strategy C inside it. How the stretch ended
-    decides what happens next, and the first of these that applies is used:
+    Each stretch runs with Strategy C inside it, then the first that applies is used:
 
-        E  the agent finished but its work fails a check  -> show it the failures
-        D  the agent got stuck                            -> a stronger model
-        F  neither of those can help any more             -> start over, files kept
+        E  finished, but the work fails a check  -> show it the failures
+        D  stuck                                 -> a stronger model
+        F  neither can help any more             -> start over, files kept
 
-    Each one produces a checkpoint, which the next stretch starts from. If none
-    applies, the run stands as it is.
-
-    The limits in `agent_config` bound the attempt at the task, not each
-    stretch: turns carry over, and a stronger model gets the budget that is left.
-
-    Without a store there are no checkpoints to continue from, so this is one
-    attempt. `run_fn` and `client_factory` exist so a test needs neither a
-    container nor an API key.
+    Limits cover the whole attempt. Without a store there is only one stretch.
     """
     config = config or RunConfig()
     agent_config = agent_config or getattr(client, "config", None) or AgentConfig()
@@ -453,9 +388,7 @@ def run_task_with_recovery(
 
     while True:
         active = _config_for_stretch(agent_config, resume_from)
-        # The caller's client is bound to the model it was built with. Also true
-        # on a resume: a run killed after a handoff continues on the model it had
-        # reached, not the one the command line names.
+        # After a handoff the active model differs from the one `client` was built for.
         stretch_client = client if active.model == agent_config.model else client_factory(active)
 
         run = run_task_with_rollback(
@@ -548,11 +481,7 @@ def _repair_step(run: TaskRun) -> RepairStep:
 def _restart(
     task: Task, run: TaskRun, active: AgentConfig, checkpoint: Checkpoint
 ) -> Optional[Checkpoint]:
-    """Strategy F: the same model and the same files, with a new conversation.
-
-    Called last, so a stuck run here has no stronger model to go to and a failed
-    check here has no repairs left.
-    """
+    """Strategy F: same model and files, new conversation. Tried last."""
     policy = active.restart
     if not policy.enabled or len(checkpoint.restarts) >= policy.max_restarts:
         return None
@@ -609,11 +538,7 @@ def _config_for_stretch(
 def _handoff(
     task: Task, agent: AgentRun, active: AgentConfig, checkpoint: Checkpoint
 ) -> Optional[Checkpoint]:
-    """Strategy D: the next model up the ladder, when this one is stuck.
-
-    No other stop reason escalates: an API failure would follow the task to a
-    different model on the same API.
-    """
+    """Strategy D: the next model up the ladder, only when this one is stuck."""
     if agent.stop_reason != StopReason.AGENT_LOOP:
         return None
     stronger = next_model(active.escalation.ladder, active.model)
@@ -629,9 +554,7 @@ def _handoff(
         usage=dict(agent.usage),
     )
     logger.warning("%s: %s is stuck, handing over to %s", task.task_id, active.model, stronger)
-    # The files, the turn count and the history carry over. The conversation
-    # does not, and neither does the usage: those tokens are now on the step,
-    # and left here they would be priced at the stronger model's rates.
+    # Usage is not carried: it is on the step, priced at the old model's rates.
     return _continue_from(
         checkpoint,
         model=stronger,
@@ -693,11 +616,7 @@ def _verify(sandbox: Sandbox, task: Task, config: RunConfig) -> Optional[Verific
 
 
 def _collect(sandbox: Sandbox, base: Path, task: Task, config: RunConfig) -> Optional[Patch]:
-    """Diff the agent's container against the pristine base export.
-
-    Returns None when the container is already gone -- `Sandbox` destroys itself
-    on a command timeout, and there is then nothing left to copy out.
-    """
+    """Diff the agent's container against the base export, or None if it is gone."""
     if sandbox.container_id is None:
         return None
     artifacts = (
@@ -715,12 +634,7 @@ def _grade(
     repo: Optional[Path],
     config: RunConfig,
 ) -> EvaluationResult:
-    """Grade the patch in a fresh container, never the agent's own.
-
-    Artifacts go under `graded/` so they cannot overwrite the agent's tree: the
-    two are different answers to different questions -- what the agent left
-    behind, and what that diff does on a clean checkout.
-    """
+    """Grade the patch in a fresh container, never the agent's own."""
     evaluation_config = EvaluationConfig(
         repo_cache=config.repo_cache,
         artifacts_dir=Path(config.artifacts_dir) / "graded" if config.artifacts_dir else None,

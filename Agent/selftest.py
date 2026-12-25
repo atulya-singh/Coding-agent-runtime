@@ -1,18 +1,9 @@
 """Prove the loop's control flow before spending a single real token.
 
-Every exit path, budget and malformed-input case is driven here against a
-scripted model and a fake toolset, so the whole thing runs with no Docker, no
-API key and no network. That matters because the expensive half of this system
-(a real model, a real container) is the worst place to discover that the loop
-mishandles a truncated turn or forgets to answer a tool_use block.
-
-The live half then runs the whole thing for real -- container, setup, toolhost,
-tool calls, diff, grade -- with a scripted agent that replays the task's known
-upstream fix. It needs Docker but still no API key: if that run does not grade
-as solved, the wiring is wrong, because the patch is correct by construction.
-
-    python -m Agent.selftest              # offline checks, then one live task
+    python -m Agent.selftest              # offline checks, then live Docker runs
     python -m Agent.selftest --offline    # no Docker, no network
+
+Scripted models throughout, so no API key is needed.
 """
 from __future__ import annotations
 
@@ -97,12 +88,7 @@ class FakeToolset:
 
 
 class DyingToolset(FakeToolset):
-    """A FakeToolset whose sandbox tears itself down on the first call.
-
-    Sandbox.run_command destroys the container when a command times out, because
-    a killed `docker exec` leaves the process inside still running. Everything
-    after that point fails identically, which is the case this stands in for.
-    """
+    """A FakeToolset whose sandbox dies on the first call, as a command timeout does."""
 
     class _Sandbox:
         container_id = "abc123"
@@ -445,10 +431,7 @@ class FakeStore:
 
 
 class ScriptedRunTask:
-    """Stands in for run_task: returns each of `results` in turn, recording
-    the `resume_from` it was called with each time -- what a test checks to
-    confirm a rollback actually chained onto the checkpoint it was given,
-    rather than quietly starting over."""
+    """Stands in for run_task: returns `results` in turn, recording each `resume_from`."""
 
     def __init__(self, results: List[TaskRun]):
         self.results = list(results)
@@ -509,11 +492,7 @@ class FileToolset(FakeToolset):
 
 
 class RebuildingRunTask:
-    """run_task without Docker: the real loop, recorder, store and patch replay.
-
-    What run_task saves when a container dies is what a rollback has to cope
-    with, so none of that part may be faked.
-    """
+    """run_task without Docker: the real loop, recorder, store and patch replay."""
 
     BASE = {"a.py": "original\n"}
 
@@ -1436,13 +1415,7 @@ def check_resume(c: Checks) -> None:
 
 
 def check_retries_on_the_record(c: Checks) -> None:
-    """A retry the client absorbed still has to reach the run record.
-
-    The loop never sees one -- Recovery swallows it inside ModelClient, which
-    is the point: a rate limit should not end a forty-turn run. But a harness
-    that hides its own interruptions makes every environment look healthy, so
-    the one thing that must not be silent is the record.
-    """
+    """A retry the client absorbed still has to reach the run record."""
 
     class RetryingClient(ScriptedClient):
         """A scripted client that also claims to have retried."""
@@ -1625,9 +1598,7 @@ def check_loop_detection(c: Checks) -> None:
     c.equal("  ...so the same script runs to the end", off.turns, 9)
     c.check("  ...making the two comparable on one variable", run.turns != off.turns)
 
-    # An agent that announces it is done in the same turn it repeats itself
-    # gets to be done: the point is to stop a run going nowhere, not to
-    # override one that has arrived.
+    # An agent that says it is done while repeating itself gets to be done.
     both = ModelResponse(
         content=[
             {
@@ -1800,9 +1771,8 @@ def run_end_to_end(c: Checks, task_ids, dataset_dir: Path, repo_cache: Path) -> 
 def run_live_escalation(c: Checks, dataset_dir: Path, repo_cache: Path) -> None:
     """The handoff across two real containers.
 
-    The weak agent writes a file and then gets stuck. The strong one replays the
-    known fix without touching that file, so finding it in the final diff proves
-    the weak agent's work crossed over.
+    The strong agent never touches the weak one's file, so finding it in the final
+    diff proves the work crossed over.
     """
     task_dir = discover_task_dirs(dataset_dir)[0]
     task = load_task(task_dir)
